@@ -107,7 +107,7 @@ enum {
   LEX_DIGRAPHS = 1 << 1,         // <: :> <% %> %: %:%:
   LEX_TRIGRAPHS = 1 << 2,        // ??= ??( ??/ and the rest
   LEX_UCNS = 1 << 3,             // \u and \U in identifiers
-  LEX_HEX_FLOAT_SIGNS = 1 << 4,  // p+ and p- inside a pp-number
+  LEX_HEX_FLOAT_SIGNS = 1 << 4,  // p+ and p- inside any pp-number, not just 0x
   LEX_UTF_PREFIXES = 1 << 5,     // u"" U"" u8"" u'' U''
   LEX_U8_CHARS = 1 << 6,         // u8''
   LEX_DIGIT_SEPARATORS = 1 << 7, // 1'000'000
@@ -120,7 +120,10 @@ u32 lex_features(Dialect d) {
   u32 f = 0;
   bool c99 = d.version >= STD_C99 || d.gnu;
   if (c99) {
-    f |= LEX_LINE_COMMENTS | LEX_UCNS | LEX_HEX_FLOAT_SIGNS;
+    f |= LEX_LINE_COMMENTS | LEX_UCNS;
+  }
+  if (d.version >= STD_C99) {
+    f |= LEX_HEX_FLOAT_SIGNS;
   }
   if (d.version >= STD_C94 || d.gnu) {
     f |= LEX_DIGRAPHS;
@@ -397,7 +400,64 @@ static const char *lex_kind_name(u8 kind) {
   X(ID_EMBED, "embed")                                                         \
   X(ID___HAS_INCLUDE, "__has_include")                                         \
   X(ID___HAS_INCLUDE_NEXT, "__has_include_next")                               \
-  X(ID___HAS_EMBED, "__has_embed")
+  X(ID___HAS_EMBED, "__has_embed")                                             \
+  X(ID_DEFINE, "define")                                                       \
+  X(ID_UNDEF, "undef")                                                         \
+  X(ID_IFDEF, "ifdef")                                                         \
+  X(ID_IFNDEF, "ifndef")                                                       \
+  X(ID_ELIF, "elif")                                                           \
+  X(ID_ELIFDEF, "elifdef")                                                     \
+  X(ID_ELIFNDEF, "elifndef")                                                   \
+  X(ID_ENDIF, "endif")                                                         \
+  X(ID_LINE, "line")                                                           \
+  X(ID_ERROR, "error")                                                         \
+  X(ID_WARNING, "warning")                                                     \
+  X(ID_PRAGMA, "pragma")                                                       \
+  X(ID_IDENT, "ident")                                                         \
+  X(ID_SCCS, "sccs")                                                           \
+  X(ID_DEFINED, "defined")                                                     \
+  X(ID___VA_ARGS__, "__VA_ARGS__")                                             \
+  X(ID___VA_OPT__, "__VA_OPT__")                                               \
+  X(ID__PRAGMA, "_Pragma")                                                     \
+  X(ID___FILE__, "__FILE__")                                                   \
+  X(ID___LINE__, "__LINE__")                                                   \
+  X(ID___COUNTER__, "__COUNTER__")                                             \
+  X(ID___INCLUDE_LEVEL__, "__INCLUDE_LEVEL__")                                 \
+  X(ID___BASE_FILE__, "__BASE_FILE__")                                         \
+  X(ID___FILE_NAME__, "__FILE_NAME__")                                         \
+  X(ID___DATE__, "__DATE__")                                                   \
+  X(ID___TIME__, "__TIME__")                                                   \
+  X(ID___TIMESTAMP__, "__TIMESTAMP__")                                         \
+  X(ID___HAS_ATTRIBUTE, "__has_attribute")                                     \
+  X(ID___HAS_C_ATTRIBUTE, "__has_c_attribute")                                 \
+  X(ID___HAS_CPP_ATTRIBUTE, "__has_cpp_attribute")                             \
+  X(ID___HAS_DECLSPEC_ATTRIBUTE, "__has_declspec_attribute")                   \
+  X(ID___HAS_BUILTIN, "__has_builtin")                                         \
+  X(ID___HAS_FEATURE, "__has_feature")                                         \
+  X(ID___HAS_EXTENSION, "__has_extension")                                     \
+  X(ID___HAS_WARNING, "__has_warning")                                         \
+  X(ID___IS_IDENTIFIER, "__is_identifier")                                     \
+  X(ID___BUILDING_MODULE, "__building_module")                                 \
+  X(ID___IS_TARGET_ARCH, "__is_target_arch")                                   \
+  X(ID___IS_TARGET_VENDOR, "__is_target_vendor")                               \
+  X(ID___IS_TARGET_OS, "__is_target_os")                                       \
+  X(ID___IS_TARGET_ENVIRONMENT, "__is_target_environment")                     \
+  X(ID___IS_TARGET_VARIANT_OS, "__is_target_variant_os")                       \
+  X(ID___IS_TARGET_VARIANT_ENVIRONMENT, "__is_target_variant_environment")     \
+  X(ID_ONCE, "once")                                                           \
+  X(ID_PUSH_MACRO, "push_macro")                                               \
+  X(ID_POP_MACRO, "pop_macro")                                                 \
+  X(ID_GCC, "GCC")                                                             \
+  X(ID_SYSTEM_HEADER, "system_header")                                         \
+  X(ID_POISON, "poison")                                                       \
+  X(ID_LIMIT, "limit")                                                         \
+  X(ID_PREFIX, "prefix")                                                       \
+  X(ID_SUFFIX, "suffix")                                                       \
+  X(ID_IF_EMPTY, "if_empty")                                                   \
+  X(ID___LIMIT__, "__limit__")                                                 \
+  X(ID___PREFIX__, "__prefix__")                                               \
+  X(ID___SUFFIX__, "__suffix__")                                               \
+  X(ID___IF_EMPTY__, "__if_empty__")
 
 typedef enum {
   LEX_PREDEFINED(LEX_ENUM) ID_PREDEFINED_COUNT,
@@ -1790,6 +1850,12 @@ static LexStatus lex_number(Lexer *lx, const LexSrc *src, const u8 *p,
         continue;
       }
       if (e == 'p') {
+        // Before C99 only a number that starts with 0x takes the sign, as
+        // in Clang
+        if (p[0] == '0' && (p[1] | 0x20) == 'x') {
+          q++;
+          continue;
+        }
         lx->uses |= LEX_HEX_FLOAT_SIGNS;
         if (lx->features & LEX_HEX_FLOAT_SIGNS) {
           q++;
@@ -2340,7 +2406,7 @@ static LexFileResult lex_run(Lexer *lx, FileStream *s, LexSrc src,
     // continue into bytes not yet read, and hands everything else to the
     // byte-wise path below.
     if (!src.more || src.end - p >= 192) {
-      if (p < blk || p >= blk + 64) {
+      if (blk == NULL || p < blk || p >= blk + 64) {
         blk = p;
         scan_classify64(blk, &lx->block, &m);
       }

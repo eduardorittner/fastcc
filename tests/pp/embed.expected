@@ -1,0 +1,19 @@
+# 1 "embed.c"
+
+const unsigned char all[] = {
+65, 66, 67, 10
+};
+const unsigned char two[] = {
+65, 66
+};
+
+const unsigned char one[] = {
+0x10,65, 0x20
+};
+const unsigned char none[] = {
+-1
+};
+
+has_embed
+
+int after;

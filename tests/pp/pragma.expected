@@ -1,0 +1,36 @@
+pragma.c:10:9: warning: #pragma once in main file
+pragma.c:12:9: warning: hello
+pragma.c:13:9: warning: joined text
+pragma.c:25:1: warning: escaped \042quote\042
+# 1 "pragma.c"
+
+
+
+#pragma omp parallel for 4
+#pragma GCC diagnostic push
+#pragma GCC diagnostic pop
+
+#pragma STDC FP_CONTRACT ON
+#pragma pack(push, N)
+
+
+#pragma message("hello")
+#pragma message("joined text")
+
+
+
+
+5
+
+4
+#pragma pack(pop)
+after
+
+before
+#pragma unroll 8
+after
+#pragma message("escaped \042quote\042")
+#ident "version"
+x
+#pragma weak foo
+y

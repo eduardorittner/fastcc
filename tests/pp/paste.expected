@@ -1,0 +1,33 @@
+paste.c:5:51: error: pasting formed '..', an invalid preprocessing token
+paste.c:6:17: error: pasting formed '<::>', an invalid preprocessing token
+paste.c:7:25: error: pasting formed 'cat(', an invalid preprocessing token
+# 1 "paste.c"
+
+
+
+
+xy y x 12 . . <<= ->
+%:%: <: :> L'a' u8"s" 1e+ 0x1p-3
+123 cat (1, 2)
+
+123 3 a
+
+printf("x") printf("x", 1) printf("x", 1, 2) printf("x", )
+
+printf("y") printf("y" , 3, 4)
+
+f(a) f(a, 1)
+
+[] [1] [1, 2] [,] [(a, b), c]
+
+
+[] [] [()]
+
+
+id_suffix prefix_id _suffix prefix_
+
+
+
+"##"
+
+abab

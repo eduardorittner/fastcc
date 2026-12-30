@@ -58,6 +58,7 @@ unicode: build/tools/unicode
 test: build/debug/fastcc
 	tests/lex.sh build/debug/fastcc
 	tests/cache.sh build/debug/fastcc
+	tests/pp.sh build/debug/fastcc
 
 # Keeps the fetched reference projects in build/refs
 clean:

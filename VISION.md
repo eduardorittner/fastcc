@@ -248,7 +248,8 @@ Each file is read and lexed once while the server runs, and the preprocessor str
 - Macro bodies are compiled at `#define` time: parameter positions and `#` and `##` operands are marked, so expansion is mostly a copy.
 - Recursion is prevented with a being-expanded flag per macro and a no-expand bit per token, which gives the standard behaviour without hide sets.
 - Include guards and `#pragma once` are detected, so a repeated include does not reopen the file. Include path lookups are cached.
-- Inactive `#if` blocks are skipped by a scanner that looks only for directives, while still respecting comments and literals.
+- Inactive `#if` blocks are skipped through a directive index rather than a scanner over raw text. The lexer already marks each `#` that starts a line, so the first time a translation unit skips in a file, the preprocessor lists that file's conditional directives with each one's matching `#elif`, `#else` and `#endif`. Skipping a block is then one jump, and comments and literals are never looked at again. The index depends only on the file's tokens, so it can later be kept with them in the server's cache.
+- Literal spellings go into one spelling buffer per translation unit: those of the files' literals, copied as their tokens are read, and those the preprocessor makes, such as stringified arguments, pasted tokens and the values of `__FILE__` and `__LINE__`. A preprocessed token's payload is an offset in that buffer, so tokens stay 16 bytes, mean the same wherever they came from, and never point into a window or an arena that may move.
 - Supported beyond the standard: `#include_next`, `__has_include`, `__has_attribute`, `__has_feature`, `__has_builtin`, `__VA_OPT__`, GNU named variadic parameters, `, ## __VA_ARGS__`, `#pragma push_macro`, `__COUNTER__`, `#embed`.
 - Pragmas that affect parsing, such as `#pragma pack`, are passed to the parser as tokens.
 

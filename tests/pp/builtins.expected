@@ -1,0 +1,42 @@
+# 1 "builtins.c"
+
+"builtins.c" 2 "builtins.c" "builtins.c" 0
+0 1 2
+
+5
+7
+
+
+10 1 2
+10
+"Nov 14 2023" "22:13:20"
+# 100 "builtins.c"
+100
+# 200 "renamed.c"
+200 "renamed.c" "renamed.c"
+# 300 "gnu.c"
+300 "gnu.c"
+
+has_attribute
+
+
+
+
+202003L 1 201904L
+
+has_feature
+
+
+has_include
+
+
+is_identifier
+
+
+target
+
+
+defined_file
+
+
+defined_has

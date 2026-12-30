@@ -70,9 +70,7 @@
 6:57 number S 1.5x | error=bad-suffix@3
 6:62 number S 1..5 | error=bad-suffix@2
 7:1 number B 0x1p3 | float base=16 value=8 uses=hex-float
-7:7 number S 0x1P | error=bad-exponent@3
-7:11 punct - -
-7:12 number - 2 | int base=10 value=2
+7:7 number S 0x1P-2 | float base=16 value=0.25 uses=hex-float
 7:14 number S 0x1.8p1 | float base=16 value=3 uses=hex-float
 7:22 number S 0x.8p1 | float base=16 value=1 uses=hex-float
 7:29 number S 0x1.8 | error=bad-exponent@5

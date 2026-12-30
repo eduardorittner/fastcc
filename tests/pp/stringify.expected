@@ -1,0 +1,21 @@
+stringify.c:10:1: error: too many arguments provided to function-like macro invocation
+stringify.c:10:20: error: too many arguments provided to function-like macro invocation
+# 1 "stringify.c"
+
+
+
+
+"a" "a + b" "" "" "\"s\"" "'\\''" "\"\\\"\\\\\" '\"'"
+"L\"wide\" u8\"utf8\" U'x'" "\n" "a\b" "@" "x"
+"leading" "trailing" "a b c"
+
+
+str "(a, b)" str
+
+"1" "2" "" "" "x" "y"
+
+"" "a" "a,b" "a , b" "a, , b"
+
+"1" "v1" "16"
+
+"é" "\"é\""

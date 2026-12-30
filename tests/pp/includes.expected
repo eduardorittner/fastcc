@@ -1,0 +1,63 @@
+# 1 "includes.c"
+# 1 "./inc/forced.h" 1
+
+forced_h "./inc/forced.h"
+# 1 "includes.c" 2
+# 1 "./local.h" 1
+local_h 1 "./local.h"
+# 6 "includes.c" 2
+# 1 "inc/q/quoted.h" 1
+quoted_h
+# 7 "includes.c" 2
+# 1 "inc/a/both.h" 1
+
+
+both_a "inc/a/both.h"
+# 1 "inc/b/both.h" 1
+
+
+
+both_b "inc/b/both.h" 2
+
+
+
+no_more_both
+# 5 "inc/a/both.h" 2
+# 8 "includes.c" 2
+# 1 "./once.h" 1
+
+once_h "./once.h"
+# 10 "includes.c" 2
+# 1 "./inc/once.h" 1
+
+once_h "./inc/once.h"
+# 12 "includes.c" 2
+# 1 "inc/sys/system.h" 1 3
+system_h "inc/sys/system.h"
+# 1 "inc/sys/sibling.h" 1 3
+sibling_h "inc/sys/sibling.h"
+# 3 "inc/sys/system.h" 2 3
+# 13 "includes.c" 2
+# 1 "inc/after/late.h" 1 3
+late_h "inc/after/late.h"
+# 14 "includes.c" 2
+# 1 "./local.h" 1
+local_h 1 "./local.h"
+# 19 "includes.c" 2
+# 1 "inc/sys/system.h" 1 3
+system_h "inc/sys/system.h"
+# 1 "inc/sys/sibling.h" 1 3
+sibling_h "inc/sys/sibling.h"
+# 3 "inc/sys/system.h" 2 3
+# 21 "includes.c" 2
+
+has_include
+
+
+has_include_macro
+
+
+guard_kept_a
+
+forced_value = forced
+end

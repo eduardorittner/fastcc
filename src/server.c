@@ -88,6 +88,7 @@ typedef enum {
   DRIVER_DUMP,        // -dump-raw-tokens
   DRIVER_DUMP_TOKENS, // -dump-tokens
   DRIVER_BENCH,       // --fastcc-lex-bench
+  DRIVER_PREPROCESS,  // -E
 } DriverAction;
 
 typedef struct {
@@ -97,6 +98,9 @@ typedef struct {
   bool memory; // read each file whole and lex it from memory
   u32 jobs;    // files in flight at once, or 0 for 8 per thread
   bool no_cache; // lex every file, neither using nor filling the cache
+  PPOptions pp;
+  bool dump_macros; // -dM: the macros defined at the end, not the tokens
+  bool markers;     // line markers in -E output; -P turns them off
 } DriverOptions;
 
 static void driver_flush(PlatformFile f, Buf *out) {
@@ -142,6 +146,7 @@ bool driver_init(void) {
     return false;
   }
   cache_init(&driver_cache);
+  pp_global_init();
   return true;
 }
 
@@ -175,6 +180,8 @@ typedef struct {
   KeywordTable keywords;
   LitConfig lits;
   CacheSession session; // what this request has checked in the file cache
+  PPDirSession dirs;    // the directories this request has checked
+  PlatformFile out;     // where the output goes: req->out, or -o's file
 } DriverLex;
 
 // A window slot: one file's job and its result
@@ -182,7 +189,8 @@ typedef struct {
   DriverLex *dl;
   u32 input;
   WorkGroup group;
-  Buf out;           // the dump, for the dump actions
+  Buf out;           // the dump, for the dump actions, or the -E output
+  Buf err;           // diagnostics, written in input order
   const char *error; // what went wrong, or NULL
   bool hit; // came from the file cache
   u64 bytes, tokens, lines, lex_ns, io_ns;
@@ -272,11 +280,115 @@ static void driver_lex_use(DriverFile *f, const LexedFile *use,
   }
 }
 
+// What the preprocessor's loader needs: the job and its thread
+typedef struct {
+  WorkCtx *ctx;
+  DriverFile *f;
+  DriverLocal *d;
+} DriverLoad;
+
+// Loads a file for the preprocessor, from the file cache if it is there,
+// else read and lexed into arena and put in the cache
+static const char *driver_load(void *arg, const char *abs, Arena *arena,
+                               PPLoaded *out) {
+  DriverLoad *l = arg;
+  DriverLex *dl = l->f->dl;
+  const DriverOptions *opt = dl->opt;
+  CachePath *claim = NULL;
+  out->pin = NULL;
+  if (!opt->no_cache) {
+    const LexedFile *use = NULL;
+    CacheResult r =
+        cache_lookup(&driver_cache, &dl->session, l->ctx, abs, dl->features,
+                     &use, &out->pin, &claim, &out->info);
+    if (r == CACHE_NO_FILE) {
+      return "cannot open";
+    }
+    if (use != NULL) {
+      out->lexed = use;
+      return NULL;
+    }
+  }
+  u64 mark = arena->offset;
+  LexedFile lexed;
+  i64 read_at;
+  Hash128 hash;
+  const char *error = driver_read_lex(l->d, opt, abs, arena, &lexed,
+                                      &out->info, &read_at, &hash, l->f);
+  if (error != NULL) {
+    if (claim != NULL) {
+      cache_abandon(&driver_cache, l->ctx, claim);
+    }
+    return error;
+  }
+  if (claim != NULL) {
+    out->lexed = cache_store(&driver_cache, &dl->session, l->ctx, claim,
+                             &out->info, read_at, hash, dl->features, &lexed,
+                             &out->pin);
+    ArenaPopTo(arena, mark); // the cache holds its own copy
+    return NULL;
+  }
+  LexedFile *keep = ArenaPush(arena, sizeof(LexedFile), 8);
+  *keep = lexed;
+  out->lexed = keep;
+  return NULL;
+}
+
+// Preprocesses one input, for -E and -dM
+static void driver_pp_file(WorkCtx *ctx, DriverFile *f) {
+  DriverLex *dl = f->dl;
+  const DriverOptions *opt = dl->opt;
+  DriverLocal *d = driver_local(ctx);
+  lex_set_features(&d->lx, dl->features);
+  DriverLoad load = {.ctx = ctx, .f = f, .d = d};
+  PP *pp = pp_acquire();
+  pp->load = driver_load;
+  pp->load_ctx = &load;
+  pp->lx = &d->lx;
+  pp->idents = &driver_idents;
+  pp->dirs = &dl->dirs;
+  if (pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd)) {
+    PPToken t;
+    if (opt->dump_macros) {
+      do {
+        pp_next(pp, &t);
+      } while (t.kind != PP_TOK_EOF);
+      pp_print_macros(pp, &f->out);
+    } else {
+      PPPrinter p = {.pp = pp,
+                     .out = &f->out,
+                     .markers = opt->markers,
+                     .inst = UINT32_MAX,
+                     .line_start = true};
+      for (;;) {
+        pp_next(pp, &t);
+        if (t.kind == PP_TOK_EOF) {
+          break;
+        }
+        pp_print(&p, &t);
+      }
+      if (!p.line_start) {
+        BufAppend(&f->out, "\n", 1);
+      }
+    }
+  }
+  BufAppend(&f->err, pp->diag.data, pp->diag.len);
+  if (pp->errors > 0 || pp->fatal) {
+    f->error = ""; // reported in its diagnostics
+  }
+  pp_end(pp);
+  pp_release(pp);
+}
+
 static void driver_lex_file(WorkCtx *ctx, void *arg) {
   DriverFile *f = arg;
   DriverLex *dl = f->dl;
   const DriverOptions *opt = dl->opt;
   const char *input = dl->inputs[f->input];
+  if (opt->action == DRIVER_PREPROCESS) {
+    driver_pp_file(ctx, f);
+    return;
+  }
   DriverLocal *d = driver_local(ctx);
   lex_set_features(&d->lx, dl->features);
 
@@ -291,8 +403,9 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
   CachePath *claim = NULL;
   if (!opt->no_cache) {
     u64 t0 = platform_time_ns();
+    PlatformFileInfo checked;
     CacheResult r = cache_lookup(&driver_cache, &dl->session, ctx, path,
-                                 dl->features, &use, &pin, &claim);
+                                 dl->features, &use, &pin, &claim, &checked);
     f->io_ns += platform_time_ns() - t0;
     if (r == CACHE_NO_FILE) {
       f->error = "cannot open";
@@ -335,21 +448,25 @@ static void driver_lex_start(WorkCtx *ctx, DriverFile *f, u32 input) {
   f->hit = false;
   f->bytes = f->tokens = f->lines = f->lex_ns = f->io_ns = 0;
   BufReset(&f->out);
+  BufReset(&f->err);
   work_submit(ctx->pool, ctx, &f->group, WORK_JOB, driver_lex_file, f);
 }
 
 static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
-                      u32 count, const DriverOptions *opt) {
+                      u32 count, const DriverOptions *opt, PlatformFile out_file) {
   DriverLex *dl = ArenaPush(ctx->arena, sizeof(DriverLex), 64);
   *dl = (DriverLex){.req = req,
                     .opt = opt,
                     .inputs = inputs,
                     .count = count,
+                    .out = out_file,
                     .features = lex_features(opt->dialect),
                     .lits = lit_config(opt->dialect)};
   lex_keywords(opt->dialect, &dl->keywords);
   cache_session_begin(&dl->session);
-  bool dump = opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS;
+  pp_dir_session_begin(&dl->dirs);
+  bool dump = opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS ||
+              opt->action == DRIVER_PREPROCESS;
 
   u32 threads = ctx->pool->workers + (ctx == work_pool_owner(ctx->pool));
   u32 window = opt->jobs != 0 ? opt->jobs : DRIVER_WINDOW_PER_THREAD * threads;
@@ -363,6 +480,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
     if (dump) {
       BufInit(&files[k].out, DRIVER_OUT_RESERVE);
     }
+    BufInit(&files[k].err, DRIVER_OUT_RESERVE);
   }
   Buf out;
   BufInit(&out, DRIVER_OUT_RESERVE);
@@ -378,10 +496,17 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
   for (u32 i = 0; i < count; i++) {
     DriverFile *f = &files[i % window];
     work_wait(ctx, &f->group);
+    if (f->err.len > 0) {
+      driver_flush(dl->out, &out); // keep the output before its diagnostics
+      platform_file_write(req->err, f->err.data, f->err.len);
+    }
     if (f->error != NULL) {
-      driver_error(req, f->error, inputs[i]);
+      if (f->error[0] != 0) {
+        driver_error(req, f->error, inputs[i]);
+      }
       status = 1;
-    } else {
+    }
+    if (f->error == NULL || opt->action == DRIVER_PREPROCESS) {
       files_ok++;
       hits += f->hit;
       bytes += f->bytes;
@@ -390,7 +515,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
       if (f->out.len > 0) {
         BufAppend(&out, f->out.data, f->out.len);
         if (out.len >= DRIVER_OUT_FLUSH) {
-          driver_flush(req->out, &out);
+          driver_flush(dl->out, &out);
         }
       }
     }
@@ -418,15 +543,140 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
                      (unsigned long long)cache_bytes(&driver_cache));
     BufAppend(&out, line, (u64)n);
   }
-  driver_flush(req->out, &out);
+  driver_flush(dl->out, &out);
   BufRelease(&out);
+  pp_dir_session_end(&dl->dirs);
   cache_session_end(&dl->session);
-  if (dump) {
-    for (u32 k = 0; k < window; k++) {
+  for (u32 k = 0; k < window; k++) {
+    if (dump) {
       BufRelease(&files[k].out);
     }
+    BufRelease(&files[k].err);
   }
   return status;
+}
+
+// The request's value of an environment variable, or NULL
+static const char *driver_env(const Request *req, const char *name) {
+  u64 len = strlen(name);
+  for (u32 i = 0; i < req->envc; i++) {
+    if (strncmp(req->envp[i], name, len) == 0 && req->envp[i][len] == '=') {
+      return req->envp[i] + len + 1;
+    }
+  }
+  return NULL;
+}
+
+// The preprocessor's options from the command line, gathered while the
+// arguments are parsed and turned into PPOptions after
+typedef struct {
+  Buf dirs;   // PPDir, one list per group below, joined in search order
+  Buf quote;  // PPDir: -iquote
+  Buf angled; // PPDir: -I and -F
+  Buf system; // PPDir: -isystem
+  Buf after;  // PPDir: -idirafter
+  Buf predefines; // text of #define, #undef and #include lines
+  Buf includes;   // text of the #include lines for -include, after the rest
+  const char *sysroot;
+  bool no_std;     // -nostdinc
+  bool no_builtin; // -nobuiltininc
+  bool no_system;  // -nostdlibinc
+} DriverPP;
+
+static void driver_pp_dir(Arena *arena, Buf *list, const char *path, u8 kind,
+                          bool system, bool framework) {
+  PPDir *d = BufExtend(list, sizeof(PPDir));
+  d->path = path;
+  d->kind = kind;
+  d->system = system;
+  d->framework = framework;
+  (void)arena;
+}
+
+// -DNAME, -DNAME=VALUE, or -UNAME as a line of the predefines
+static void driver_pp_define(DriverPP *p, const char *arg, bool undef) {
+  if (undef) {
+    BufAppend(&p->predefines, "#undef ", 7);
+    BufAppend(&p->predefines, arg, strlen(arg));
+  } else {
+    BufAppend(&p->predefines, "#define ", 8);
+    const char *eq = strchr(arg, '=');
+    if (eq == NULL) {
+      BufAppend(&p->predefines, arg, strlen(arg));
+      BufAppend(&p->predefines, " 1", 2);
+    } else {
+      BufAppend(&p->predefines, arg, (u64)(eq - arg));
+      BufAppend(&p->predefines, " ", 1);
+      BufAppend(&p->predefines, eq + 1, strlen(eq + 1));
+    }
+  }
+  BufAppend(&p->predefines, "\n", 1);
+}
+
+// Joins the search lists in Clang's order: -iquote, -I and -F, -isystem,
+// the compiler's own headers, the system's, then -idirafter
+static void driver_pp_finish(Arena *arena, const Request *req, DriverPP *p,
+                             PPOptions *o) {
+  Buf *dirs = &p->dirs;
+  BufAppend(dirs, p->quote.data, p->quote.len);
+  BufAppend(dirs, p->angled.data, p->angled.len);
+  BufAppend(dirs, p->system.data, p->system.len);
+  if (!p->no_std && !p->no_builtin) {
+    driver_pp_dir(arena, dirs, PP_BUILTIN_DIR, PP_DIR_BUILTIN, true, false);
+  }
+  if (!p->no_std && !p->no_system) {
+    const char *root = p->sysroot;
+    if (root == NULL) {
+      root = driver_env(req, "SDKROOT");
+    }
+    char found[DRIVER_PATH_MAX];
+    if (root == NULL || root[0] == 0) {
+      if (platform_default_sysroot(driver_env(req, "DEVELOPER_DIR"), found,
+                                   sizeof(found))) {
+        root = found;
+      } else {
+        root = "";
+      }
+    }
+    const PlatformIncludeDir *sys;
+    u32 n = platform_include_dirs(&sys);
+    for (u32 i = 0; i < n; i++) {
+      u64 rl = strlen(root), pl = strlen(sys[i].path);
+      char *path = ArenaPush(arena, rl + pl + 2, 1);
+      memcpy(path, root, rl);
+      u64 at = rl;
+      if (rl > 0 && root[rl - 1] != '/' && pl > 0) {
+        path[at++] = '/';
+      }
+      memcpy(path + at, sys[i].path, pl + 1);
+      driver_pp_dir(arena, dirs, path, PP_DIR_ANGLED, true, sys[i].framework);
+    }
+  }
+  BufAppend(dirs, p->after.data, p->after.len);
+  o->dirs = (const PPDir *)(void *)dirs->data;
+  o->dir_count = (u32)(dirs->len / sizeof(PPDir));
+  BufAppend(&p->predefines, p->includes.data, p->includes.len);
+  BufAppend(&p->predefines, "", 1);
+  o->predefines = (const char *)p->predefines.data;
+
+  const char *epoch = driver_env(req, "SOURCE_DATE_EPOCH");
+  char *end = NULL;
+  long long v = epoch != NULL ? strtoll(epoch, &end, 10) : 0;
+  if (epoch != NULL && epoch[0] != 0 && *end == 0 && v >= 0) {
+    o->date = (i64)v;
+    o->date_fixed = true;
+  } else {
+    i64 now = platform_wall_ns() / 1000000000;
+    o->date = now + platform_utc_offset_s(now);
+  }
+}
+
+static void driver_pp_release(DriverPP *p) {
+  Buf *bufs[] = {&p->dirs,   &p->quote,      &p->angled,  &p->system,
+                 &p->after,  &p->predefines, &p->includes};
+  for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
+    BufRelease(bufs[i]);
+  }
 }
 
 // Runs a request on a thread of the work pool, ctx being its context
@@ -444,9 +694,87 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
                        .window = FILE_STREAM_WINDOW,
                        .memory = false,
                        .jobs = 0,
-                       .no_cache = false};
+                       .no_cache = false,
+                       .markers = true};
+  DriverPP pp = {0};
+  Buf *pp_bufs[] = {&pp.dirs,   &pp.quote,      &pp.angled,  &pp.system,
+                    &pp.after,  &pp.predefines, &pp.includes};
+  for (u32 k = 0; k < LEX_COUNT(pp_bufs); k++) {
+    BufInit(pp_bufs[k], (u64)1 << 30);
+  }
+  const char *output = NULL;
+  i32 status = 1;
   for (u32 i = 1; i < req->argc; i++) {
     const char *arg = req->argv[i];
+    // Options with a value, joined (-Idir) or as the next argument (-I dir)
+    static const char *const valued[] = {
+        "-D",        "-U",          "-I",       "-F",       "-o",
+        "-isystem",  "-iquote",     "-idirafter", "-include", "-isysroot",
+        "--sysroot", "-iframework"};
+    const char *name = NULL, *value = NULL;
+    for (u32 k = 0; k < LEX_COUNT(valued); k++) {
+      u64 len = strlen(valued[k]);
+      if (strncmp(arg, valued[k], len) != 0) {
+        continue;
+      }
+      bool short_opt = len == 2;
+      if (arg[len] == 0) {
+        if (i + 1 >= req->argc) {
+          driver_error(req, "argument to option missing", arg);
+          goto done;
+        }
+        name = valued[k];
+        value = req->argv[++i];
+      } else if (short_opt || (strcmp(valued[k], "--sysroot") == 0 &&
+                               arg[len] == '=')) {
+        name = valued[k];
+        value = arg + len + (arg[len] == '=' && !short_opt);
+      } else if (strcmp(valued[k], "-isysroot") == 0 ||
+                 strcmp(valued[k], "-iframework") == 0 ||
+                 strcmp(valued[k], "-include") == 0 ||
+                 strcmp(valued[k], "-isystem") == 0 ||
+                 strcmp(valued[k], "-iquote") == 0 ||
+                 strcmp(valued[k], "-idirafter") == 0) {
+        name = valued[k];
+        value = arg + len; // Clang takes these joined too
+      } else {
+        continue;
+      }
+      break;
+    }
+    if (name != NULL) {
+      if (strcmp(name, "-D") == 0 || strcmp(name, "-U") == 0) {
+        driver_pp_define(&pp, value, name[1] == 'U');
+      } else if (strcmp(name, "-I") == 0) {
+        driver_pp_dir(ctx->arena, &pp.angled, value, PP_DIR_ANGLED, false,
+                      false);
+      } else if (strcmp(name, "-F") == 0) {
+        driver_pp_dir(ctx->arena, &pp.angled, value, PP_DIR_ANGLED, false,
+                      true);
+      } else if (strcmp(name, "-isystem") == 0) {
+        driver_pp_dir(ctx->arena, &pp.system, value, PP_DIR_ANGLED, true,
+                      false);
+      } else if (strcmp(name, "-iframework") == 0) {
+        driver_pp_dir(ctx->arena, &pp.system, value, PP_DIR_ANGLED, true,
+                      true);
+      } else if (strcmp(name, "-iquote") == 0) {
+        driver_pp_dir(ctx->arena, &pp.quote, value, PP_DIR_QUOTE, false,
+                      false);
+      } else if (strcmp(name, "-idirafter") == 0) {
+        driver_pp_dir(ctx->arena, &pp.after, value, PP_DIR_ANGLED, true,
+                      false);
+      } else if (strcmp(name, "-include") == 0) {
+        // The preprocessor looks for it in the working directory first
+        BufAppend(&pp.includes, "#include \"", 10);
+        BufAppend(&pp.includes, value, strlen(value));
+        BufAppend(&pp.includes, "\"\n", 2);
+      } else if (strcmp(name, "-o") == 0) {
+        output = value;
+      } else {
+        pp.sysroot = value;
+      }
+      continue;
+    }
     if (strcmp(arg, "--version") == 0) {
       driver_print(req->out, "fastcc " FASTCC_BUILD_ID "\n");
       return 0;
@@ -463,8 +791,24 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
     if (strncmp(arg, "-std=", 5) == 0) {
       if (!lex_parse_std(arg + 5, &opt.dialect)) {
         driver_error(req, "unknown C standard", arg + 5);
-        return 1;
+        goto done;
       }
+    } else if (strcmp(arg, "-E") == 0) {
+      opt.action = DRIVER_PREPROCESS;
+    } else if (strcmp(arg, "-dM") == 0) {
+      opt.dump_macros = true;
+    } else if (strcmp(arg, "-P") == 0) {
+      opt.markers = false;
+    } else if (strcmp(arg, "-nostdinc") == 0) {
+      pp.no_std = true;
+    } else if (strcmp(arg, "-nobuiltininc") == 0) {
+      pp.no_builtin = true;
+    } else if (strcmp(arg, "-nostdlibinc") == 0) {
+      pp.no_system = true;
+    } else if (strncmp(arg, "-O", 2) == 0) {
+      opt.pp.optimize = strcmp(arg, "-O0") == 0                          ? 0
+                        : strcmp(arg, "-Os") == 0 || strcmp(arg, "-Oz") == 0 ? 2
+                                                                         : 1;
     } else if (strcmp(arg, "-dump-raw-tokens") == 0) {
       opt.action = DRIVER_DUMP;
     } else if (strcmp(arg, "-dump-tokens") == 0) {
@@ -479,7 +823,7 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
       unsigned long long n = strtoull(arg + 20, &end, 10);
       if (*end != 0 || n < 1 || n > ((u64)1 << 30)) {
         driver_error(req, "bad window size", arg + 20);
-        return 1;
+        goto done;
       }
       opt.window = n;
     } else if (strcmp(arg, "--fastcc-no-cache") == 0) {
@@ -490,23 +834,46 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
       unsigned long long n = strtoull(arg + 14, &end, 10);
       if (*end != 0 || n < 1 || n > 1u << 20) {
         driver_error(req, "bad job count", arg + 14);
-        return 1;
+        goto done;
       }
       opt.jobs = (u32)n;
     } else if (strncmp(arg, "-W", 2) == 0) {
       // Warnings come with the later phases
     } else if (arg[0] == '-' && arg[1] != 0) {
       driver_error(req, "unknown argument", arg);
-      return 1;
+      goto done;
     } else {
       inputs[count++] = arg;
     }
   }
   if (count == 0) {
     driver_print(req->err, "fastcc: error: no input files\n");
-    return 1;
+    goto done;
   }
-  return driver_lex(req, ctx, inputs, count, &opt);
+  if (opt.dump_macros && opt.action != DRIVER_PREPROCESS) {
+    driver_print(req->err, "fastcc: error: -dM goes with -E\n");
+    goto done;
+  }
+  opt.pp.dialect = opt.dialect;
+  opt.pp.features = lex_features(opt.dialect);
+  opt.pp.events = opt.markers;
+  driver_pp_finish(ctx->arena, req, &pp, &opt.pp);
+  PlatformFile out = req->out;
+  if (output != NULL && strcmp(output, "-") != 0) {
+    char abs[DRIVER_PATH_MAX];
+    if (!platform_path_resolve(abs, sizeof(abs), req->cwd, output) ||
+        !platform_file_create(abs, req->umask, &out)) {
+      driver_error(req, "cannot write", output);
+      goto done;
+    }
+  }
+  status = driver_lex(req, ctx, inputs, count, &opt, out);
+  if (out.handle != req->out.handle) {
+    platform_file_close(out);
+  }
+done:
+  driver_pp_release(&pp);
+  return status;
 }
 
 // --------------------------------------

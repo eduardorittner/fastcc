@@ -539,14 +539,16 @@ void cache_init(FileCache *c) {
 // whose session is s. On a hit, *out is the lexed file and *pin keeps it
 // valid until cache_unpin(*pin). On a miss, the caller owns *claim: it reads
 // and lexes the file, then gives the result to cache_store, or calls
-// cache_abandon if it cannot.
+// cache_abandon if it cannot. Unless the path is not a file, *info is its
+// fingerprint, as the request's check of it found.
 //
 // The request stats the path once. Its later uses get the contents its first
 // use got, though another request has read a newer version since, unless
 // that variant was evicted meanwhile.
 CacheResult cache_lookup(FileCache *c, CacheSession *s, WorkCtx *ctx,
                          const char *path, u32 features, const LexedFile **out,
-                         CacheGen **pin, CachePath **claim) {
+                         CacheGen **pin, CachePath **claim,
+                         PlatformFileInfo *info) {
   u32 len = (u32)strlen(path); // the path is a boundary string
   u64 hash = hash_bytes(path, len).lo;
   CacheShard *sh = &c->paths[hash % CACHE_SHARDS];
@@ -558,6 +560,7 @@ CacheResult cache_lookup(FileCache *c, CacheSession *s, WorkCtx *ctx,
   if (!k->exists) {
     return CACHE_NO_FILE;
   }
+  *info = k->info;
 
   platform_mutex_lock(&sh->mutex);
   while (e->busy) {

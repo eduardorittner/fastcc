@@ -1,0 +1,41 @@
+In file included from errors.c:2:
+./errors.h:1:2: warning: in header
+errors.c:3:8: error: macro name missing
+errors.c:4:9: error: macro name must be an identifier
+errors.c:5:9: error: 'defined' cannot be used as a macro name
+errors.c:6:14: error: duplicate macro parameter name 'x'
+errors.c:7:12: error: expected comma in macro parameter list
+errors.c:8:15: error: '#' is not followed by a macro parameter
+errors.c:9:11: error: '##' cannot appear at start of macro expansion
+errors.c:10:13: error: '##' cannot appear at end of macro expansion
+errors.c:12:9: warning: 'K' macro redefined
+errors.c:11:9: note: previous definition is here
+errors.c:13:7: error: macro name missing
+errors.c:14:7: error: macro name missing
+errors.c:16:2: error: #else without #if
+errors.c:17:2: error: #elif without #if
+errors.c:18:4: error: expected value in expression
+errors.c:20:8: error: expected value in expression
+errors.c:22:7: error: expected ')' in preprocessor expression
+errors.c:22:5: note: to match this '('
+errors.c:24:7: error: division by zero in preprocessor expression
+errors.c:26:5: error: floating point literal in preprocessor expression
+errors.c:28:2: error: invalid preprocessing directive
+errors.c:29:2: warning: a warning
+errors.c:30:2: error: an error
+errors.c:31:7: error: #line directive requires a positive integer argument
+errors.c:32:9: error: expected "FILENAME" or <FILENAME>
+errors.c:33:10: error: 'missing.h' file not found
+errors.c:35:1: error: too few arguments provided to function-like macro invocation
+errors.c:36:1: error: too many arguments provided to function-like macro invocation
+errors.c:38:13: warning: from pragma
+errors.c:39:13: error: error from pragma
+errors.c:37:1: error: unterminated function-like macro invocation
+errors.c:34:9: note: macro 'T' defined here
+errors.c:44:2: error: unterminated conditional directive
+# 1 "errors.c"
+# 1 "./errors.h" 1
+# 3 "errors.c" 2
+# 35 "errors.c"
+T
+T

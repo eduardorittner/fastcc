@@ -10,6 +10,7 @@
 #endif
 
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -585,6 +586,17 @@ typedef struct {
   u64 handle;
 } PlatformDir;
 
+// Threads get the main thread's usual stack, not the 512 KiB macOS gives
+// others: a thread waiting on another job runs queued jobs meanwhile, each a
+// whole translation unit's recursion on top of the one it waits in
+#define PLATFORM_THREAD_STACK ((u64)16 << 20)
+
+// A directory the system keeps headers in, relative to the sysroot
+typedef struct {
+  const char *path;
+  bool framework; // holds Name.framework/Headers directories
+} PlatformIncludeDir;
+
 typedef struct {
   const char *name; // valid until the next call on the same directory
   bool is_dir;
@@ -603,6 +615,20 @@ static bool platform_posix_file_open(const char *path, PlatformFile *out) {
   int fd;
   do {
     fd = open(path, O_RDONLY | O_CLOEXEC);
+  } while (fd < 0 && errno == EINTR);
+  if (fd < 0) {
+    return false;
+  }
+  out->handle = (u64)fd;
+  return true;
+}
+
+static bool platform_posix_file_create(const char *path, u32 umask_bits,
+                                       PlatformFile *out) {
+  int fd;
+  do {
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC,
+              0666 & ~(mode_t)umask_bits);
   } while (fd < 0 && errno == EINTR);
   if (fd < 0) {
     return false;
@@ -680,6 +706,14 @@ static bool platform_posix_file_info(PlatformFile file, PlatformFileInfo *out) {
   return true;
 }
 
+static bool platform_posix_dir_info(const char *path, PlatformFileInfo *out) {
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    return false;
+  }
+  platform_posix_info_from_stat(&st, out);
+  return true;
+}
 static bool platform_posix_path_info(const char *path, PlatformFileInfo *out) {
   struct stat st;
   if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
@@ -705,11 +739,34 @@ static bool platform_posix_dir_create(const char *path) {
   return mkdir(path, 0777) == 0 || errno == EEXIST;
 }
 
+static bool platform_posix_path_is_absolute(const char *path) {
+  return path[0] == '/';
+}
+static u64 platform_posix_path_dir_len(const char *path) {
+  u64 dir = 0;
+  for (u64 i = 0; path[i] != 0; i++) {
+    if (path[i] == '/') {
+      dir = i == 0 ? 1 : i; // the root keeps its slash
+    }
+  }
+  return dir;
+}
+// Copies, not snprintf, which takes the locale's lock on macOS and so
+// serializes the preprocessor's threads on every header lookup
 static bool platform_posix_path_resolve(char *dst, u64 cap, const char *dir,
                                         const char *path) {
-  int n = path[0] == '/' ? snprintf(dst, (size_t)cap, "%s", path)
-                         : snprintf(dst, (size_t)cap, "%s/%s", dir, path);
-  return n > 0 && (u64)n < cap;
+  u64 dl = path[0] == '/' ? 0 : strlen(dir);
+  u64 pl = strlen(path);
+  u64 n = dl + (dl > 0) + pl;
+  if (n == 0 || n >= cap) {
+    return false;
+  }
+  memcpy(dst, dir, dl);
+  if (dl > 0) {
+    dst[dl] = '/';
+  }
+  memcpy(dst + dl + (dl > 0), path, pl + 1);
+  return true;
 }
 
 static bool platform_posix_dir_open(const char *path, PlatformDir *out) {
@@ -759,6 +816,18 @@ static void platform_posix_dir_close(PlatformDir dir) {
 static bool platform_win32_file_open(const char *path, PlatformFile *out) {
   HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL,
                          OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  out->handle = (u64)(uintptr_t)h;
+  return true;
+}
+
+static bool platform_win32_file_create(const char *path, u32 umask_bits,
+                                       PlatformFile *out) {
+  (void)umask_bits; // Windows has no permission bits to mask
+  HANDLE h = CreateFileA(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, NULL);
   if (h == INVALID_HANDLE_VALUE) {
     return false;
   }
@@ -832,6 +901,29 @@ static bool platform_win32_file_info(PlatformFile file, PlatformFileInfo *out) {
   return true;
 }
 
+static bool platform_win32_dir_info(const char *path, PlatformFileInfo *out) {
+  HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  BY_HANDLE_FILE_INFORMATION info;
+  FILE_BASIC_INFO basic;
+  bool ok = GetFileInformationByHandle(h, &info) &&
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+            GetFileInformationByHandleEx(h, FileBasicInfo, &basic,
+                                         sizeof(basic));
+  CloseHandle(h);
+  if (ok) {
+    out->device = info.dwVolumeSerialNumber;
+    out->inode = (u64)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+    out->size = 0;
+    out->modified_ns = platform_win32_unix_ns(basic.LastWriteTime);
+    out->changed_ns = platform_win32_unix_ns(basic.ChangeTime);
+  }
+  return ok;
+}
 static bool platform_win32_path_info(const char *path, PlatformFileInfo *out) {
   HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
                          FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -866,6 +958,19 @@ static bool platform_win32_dir_create(const char *path) {
 }
 
 // Absolute: a drive letter with a separator, or a leading separator
+static bool platform_win32_path_is_absolute(const char *path) {
+  return path[0] == '\\' || path[0] == '/' ||
+         (path[0] != 0 && path[1] == ':' && (path[2] == '\\' || path[2] == '/'));
+}
+static u64 platform_win32_path_dir_len(const char *path) {
+  u64 dir = 0;
+  for (u64 i = 0; path[i] != 0; i++) {
+    if (path[i] == '/' || path[i] == '\\') {
+      dir = i == 0 || (i == 2 && path[1] == ':') ? i + 1 : i;
+    }
+  }
+  return dir;
+}
 static bool platform_win32_path_resolve(char *dst, u64 cap, const char *dir,
                                         const char *path) {
   bool absolute = path[0] == '\\' || path[0] == '/' ||
@@ -967,6 +1072,18 @@ bool platform_file_info(PlatformFile file, PlatformFileInfo *out) {
 }
 
 // platform_file_info for a path, following links, without opening the file
+// Like platform_path_info, for a directory: its times change when entries
+// are added, removed or renamed
+bool platform_dir_info(const char *path, PlatformFileInfo *out) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_dir_info(path, out);
+#elif defined(_WIN32)
+  return platform_win32_dir_info(path, out);
+#else
+#error "unsupported OS"
+#endif
+}
+
 bool platform_path_info(const char *path, PlatformFileInfo *out) {
 #if defined(__APPLE__) || defined(__linux__)
   return platform_posix_path_info(path, out);
@@ -1022,6 +1139,42 @@ bool platform_dir_create(const char *path) {
   return platform_posix_dir_create(path);
 #elif defined(_WIN32)
   return platform_win32_dir_create(path);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// Whether path is absolute, not relative to some directory
+bool platform_path_is_absolute(const char *path) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_path_is_absolute(path);
+#elif defined(_WIN32)
+  return platform_win32_path_is_absolute(path);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// The length of path's directory part: the bytes before its last separator,
+// or the separator itself for a file in the root. 0 if it has none.
+u64 platform_path_dir_len(const char *path) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_path_dir_len(path);
+#elif defined(_WIN32)
+  return platform_win32_path_dir_len(path);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// Creates path for writing, or empties it if it exists. New files get the
+// usual permissions less umask_bits.
+bool platform_file_create(const char *path, u32 umask_bits,
+                          PlatformFile *out) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_file_create(path, umask_bits, out);
+#elif defined(_WIN32)
+  return platform_win32_file_create(path, umask_bits, out);
 #else
 #error "unsupported OS"
 #endif
@@ -1108,6 +1261,69 @@ static i64 platform_posix_wall_ns(void) {
   clock_gettime(CLOCK_REALTIME, &ts);
   return (i64)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
+
+static i64 platform_posix_utc_offset_s(i64 t) {
+  time_t tt = (time_t)t;
+  struct tm tm;
+  if (localtime_r(&tt, &tm) == NULL) {
+    return 0;
+  }
+  return (i64)tm.tm_gmtoff;
+}
+
+#if defined(__APPLE__)
+// The SDK xcrun would pick: the selected developer directory's, which
+// DEVELOPER_DIR overrides, or the Command Line Tools' if that has none
+static bool platform_posix_default_sysroot(const char *developer_dir,
+                                           char *dst, u64 cap) {
+  char dev[4096];
+  if (developer_dir != NULL && developer_dir[0] != 0) {
+    snprintf(dev, sizeof(dev), "%s", developer_dir);
+  } else {
+    ssize_t n = readlink("/var/db/xcode_select_link", dev, sizeof(dev) - 1);
+    if (n <= 0) {
+      snprintf(dev, sizeof(dev), "/Library/Developer/CommandLineTools");
+    } else {
+      dev[n] = 0;
+    }
+  }
+  const char *const tails[] = {
+      "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+      "/SDKs/MacOSX.sdk"};
+  for (u32 i = 0; i < 2; i++) {
+    struct stat st;
+    int n = snprintf(dst, (size_t)cap, "%s%s", dev, tails[i]);
+    if (n > 0 && (u64)n < cap && stat(dst, &st) == 0 && S_ISDIR(st.st_mode)) {
+      return true;
+    }
+  }
+  int n = snprintf(dst, (size_t)cap,
+                   "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk");
+  return n > 0 && (u64)n < cap;
+}
+
+static const PlatformIncludeDir PLATFORM_INCLUDE_DIRS[] = {
+    {"usr/include", false},
+    {"System/Library/Frameworks", true},
+    {"System/Library/SubFrameworks", true},
+};
+#else
+static bool platform_posix_default_sysroot(const char *developer_dir,
+                                           char *dst, u64 cap) {
+  (void)developer_dir;
+  return snprintf(dst, (size_t)cap, "/") == 1;
+}
+
+static const PlatformIncludeDir PLATFORM_INCLUDE_DIRS[] = {
+    {"usr/local/include", false},
+#if defined(__aarch64__)
+    {"usr/include/aarch64-linux-gnu", false},
+#elif defined(__x86_64__)
+    {"usr/include/x86_64-linux-gnu", false},
+#endif
+    {"usr/include", false},
+};
+#endif
 
 static void platform_posix_sleep_ns(u64 ns) {
   struct timespec ts = {.tv_sec = (time_t)(ns / 1000000000u),
@@ -1321,6 +1537,27 @@ static u64 platform_win32_time_ns(void) {
   return c / f * 1000000000u + c % f * 1000000000u / f;
 }
 
+static i64 platform_win32_utc_offset_s(i64 t) {
+  (void)t;
+  TIME_ZONE_INFORMATION tz;
+  DWORD r = GetTimeZoneInformation(&tz);
+  LONG bias = tz.Bias + (r == TIME_ZONE_ID_DAYLIGHT ? tz.DaylightBias : 0);
+  return -(i64)bias * 60;
+}
+
+// Windows has no system headers of its own: they come with -I or INCLUDE
+static bool platform_win32_default_sysroot(const char *developer_dir,
+                                           char *dst, u64 cap) {
+  (void)developer_dir;
+  if (cap == 0) {
+    return false;
+  }
+  dst[0] = 0;
+  return true;
+}
+
+static const PlatformIncludeDir PLATFORM_INCLUDE_DIRS[] = {{"", false}};
+
 static i64 platform_win32_wall_ns(void) {
   FILETIME ft;
   GetSystemTimePreciseAsFileTime(&ft);
@@ -1398,6 +1635,35 @@ i64 platform_wall_ns(void) {
 #else
 #error "unsupported OS"
 #endif
+}
+
+// Seconds local time is ahead of UTC at time t, in seconds since 1970
+i64 platform_utc_offset_s(i64 t) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_utc_offset_s(t);
+#elif defined(_WIN32)
+  return platform_win32_utc_offset_s(t);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// The root the system's headers are under when no --sysroot, -isysroot or
+// SDKROOT names one. developer_dir is DEVELOPER_DIR, or NULL.
+bool platform_default_sysroot(const char *developer_dir, char *dst, u64 cap) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_default_sysroot(developer_dir, dst, cap);
+#elif defined(_WIN32)
+  return platform_win32_default_sysroot(developer_dir, dst, cap);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// The system's header directories, relative to the sysroot, in search order
+u32 platform_include_dirs(const PlatformIncludeDir **out) {
+  *out = PLATFORM_INCLUDE_DIRS;
+  return (u32)(sizeof(PLATFORM_INCLUDE_DIRS) / sizeof(PLATFORM_INCLUDE_DIRS[0]));
 }
 
 // Monotonic time in nanoseconds, for intervals only
@@ -1564,8 +1830,13 @@ static void *platform_posix_thread_entry(void *p) {
 }
 
 static bool platform_posix_thread_start(PlatformThread *t) {
+  pthread_attr_t attr;
+  pthread_attr_init(&attr);
+  pthread_attr_setstacksize(&attr, PLATFORM_THREAD_STACK);
   pthread_t id;
-  if (pthread_create(&id, NULL, platform_posix_thread_entry, t) != 0) {
+  int r = pthread_create(&id, &attr, platform_posix_thread_entry, t);
+  pthread_attr_destroy(&attr);
+  if (r != 0) {
     return false;
   }
   pthread_detach(id);
@@ -1611,7 +1882,9 @@ static DWORD WINAPI platform_win32_thread_entry(LPVOID p) {
 }
 
 static bool platform_win32_thread_start(PlatformThread *t) {
-  HANDLE h = CreateThread(NULL, 0, platform_win32_thread_entry, t, 0, NULL);
+  HANDLE h = CreateThread(NULL, (SIZE_T)PLATFORM_THREAD_STACK,
+                          platform_win32_thread_entry, t,
+                          STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
   if (h == NULL) {
     return false;
   }

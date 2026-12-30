@@ -1,0 +1,63 @@
+conditionals.c:18:16: error: expected end of line in preprocessor expression
+conditionals.c:69:45: error: token is not a valid binary operator in a preprocessor subexpression
+# 1 "conditionals.c"
+
+
+
+ok1
+
+
+ok2
+
+
+ok3
+
+
+ok4
+
+
+ok5
+
+
+no
+
+
+
+
+
+ok7
+
+
+ok8
+
+
+ok9
+# 40 "conditionals.c"
+ok10
+# 51 "conditionals.c"
+ok11
+
+
+
+
+
+
+ok12
+
+
+
+
+ok13
+
+
+
+ok14
+
+
+
+
+
+ok16
+
+
+ok17

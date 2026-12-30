@@ -16,6 +16,7 @@
 #include "unicode.c"
 #include "lex.c"
 #include "cache.c"
+#include "pp.c"
 #include "server.c"
 #include "client.c"
 
