@@ -585,6 +585,7 @@ void lex_keywords(Dialect d, KeywordTable *t) {
 #define IDENT_NAME_RESERVE ((u64)1 << 32) // offsets are u32
 #define IDENT_CHUNK ((u64)1 << 16)
 #define IDENT_CACHE_FIRST 4096
+#define IDENT_FRONT 4096 // entries of the front table, 64 KiB
 #define IDENT_CACHE_RESERVE ((u64)1 << 31)
 
 #define IDENT_LEN_SHIFT 24
@@ -613,6 +614,10 @@ typedef struct {
 typedef struct {
   IdentTable *table;
   Arena *slot_arena;
+  // A direct-mapped copy of recently used slots, small enough to stay in the
+  // CPU's cache. The slots grow with every name the thread has seen, past
+  // what the cache holds, while most lookups are for a few hot names.
+  IdentSlot *front;
   IdentSlot *slots;
   u64 slot_cap;
   u32 count;
@@ -786,14 +791,36 @@ static void ident_cache_grow(IdentCache *c) {
 
 static u32 ident_cache_miss(IdentCache *c, const u8 *s, u32 len, u32 hash,
                             u64 prefix, u64 i);
+static u32 ident_intern_slots(IdentCache *c, const u8 *s, u32 len,
+                              u32 hash, u64 prefix, u32 slot_len);
 
 // Returns the id of the spelling s[0..len), adding it if new. hash is
 // ident_hash(s, len).
 static inline u32 ident_intern(IdentCache *c, const u8 *s, u32 len, u32 hash) {
-  u64 mask = c->slot_cap - 1;
-  u64 i = hash & mask;
   u64 prefix = ident_prefix(s, len);
   u32 slot_len = (len < IDENT_LEN_MAX ? len : IDENT_LEN_MAX) << IDENT_LEN_SHIFT;
+  IdentSlot *front = &c->front[hash & (IDENT_FRONT - 1)];
+  if (front->hash == hash && front->prefix == prefix &&
+      (front->len_id & ~0u << IDENT_LEN_SHIFT) == slot_len) {
+    u32 id = (front->len_id & ((1u << IDENT_LEN_SHIFT) - 1)) - 1;
+    if (len <= 8) {
+      return id;
+    }
+    const u8 *name = ident_name(c->table, id);
+    if (StrLen(name) == len && ident_equal(name + 8, s + 8, len - 8)) {
+      return id;
+    }
+  }
+  u32 id = ident_intern_slots(c, s, len, hash, prefix, slot_len);
+  *front = (IdentSlot){.prefix = prefix, .hash = hash, .len_id = slot_len | (id + 1)};
+  return id;
+}
+
+// ident_intern past the front table
+static u32 ident_intern_slots(IdentCache *c, const u8 *s, u32 len,
+                              u32 hash, u64 prefix, u32 slot_len) {
+  u64 mask = c->slot_cap - 1;
+  u64 i = hash & mask;
   for (;;) {
     IdentSlot *slot = &c->slots[i];
     if (slot->len_id == 0) {
@@ -834,6 +861,8 @@ void ident_cache_init(IdentCache *c, IdentTable *t) {
   memset(c, 0, sizeof(*c));
   c->table = t;
   c->slot_arena = ArenaNew(IDENT_CACHE_RESERVE);
+  c->front = ArenaPush(c->slot_arena, IDENT_FRONT * sizeof(IdentSlot), 64);
+  memset(c->front, 0, IDENT_FRONT * sizeof(IdentSlot));
   c->slot_cap = IDENT_CACHE_FIRST;
   c->slots = ArenaPush(c->slot_arena, c->slot_cap * sizeof(IdentSlot), 64);
   memset(c->slots, 0, c->slot_cap * sizeof(IdentSlot));
@@ -951,12 +980,23 @@ enum {
   LEX_BLOCK_HARD = 1 << 3,  // bytes only the byte-wise path handles
 };
 
+// The classes of block comment bytes, for lex_block_comment's block path:
+// a \r is both a line feed and hard, which tells it from either
+enum {
+  LEX_COMMENT_STAR = 1 << 0,
+  LEX_COMMENT_SLASH = 1 << 1,
+  LEX_COMMENT_LF = 1 << 2,
+  LEX_COMMENT_HARD = 1 << 3, // NUL, \, and with trigraphs ?: go byte-wise
+  LEX_COMMENT_CR = LEX_COMMENT_LF | LEX_COMMENT_HARD,
+};
+
 typedef struct {
   u32 features;
   IdentCache *idents; // the calling thread's, over the shared table
   u8 class_of[256];
   u8 single[256]; // the kind of a punctuator no longer one starts, else 0
   ScanTable block;
+  ScanTable comment[2]; // [qq]: block comment bytes, see LEX_COMMENT_STAR
 
   ScanClass hspace;          // horizontal whitespace
   ScanClass block_comment;   // * and line ends
@@ -1081,6 +1121,19 @@ void lex_init(Lexer *lx, IdentCache *idents) {
       k = LEX_BLOCK_HARD;
     }
     lx->block.ascii[c] = k;
+  }
+  for (u32 qq = 0; qq < 2; qq++) {
+    ScanTable *t = &lx->comment[qq];
+    memset(t, 0, sizeof(*t));
+    t->ascii['*'] = LEX_COMMENT_STAR;
+    t->ascii['/'] = LEX_COMMENT_SLASH;
+    t->ascii['\n'] = LEX_COMMENT_LF;
+    t->ascii['\r'] = LEX_COMMENT_CR;
+    t->ascii[0] = LEX_COMMENT_HARD;
+    t->ascii['\\'] = LEX_COMMENT_HARD;
+    if (qq) {
+      t->ascii['?'] = LEX_COMMENT_HARD; // ??/ is a backslash
+    }
   }
   lex_class(&lx->hspace, " \t\f\v", 4);
   lex_class(&lx->block_comment, "*\n\r\0", 4);
@@ -1279,7 +1332,39 @@ static const u8 *lex_line_comment(Lexer *lx, const LexSrc *src, const u8 *p) {
 // sets *open.
 static const u8 *lex_block_comment(Lexer *lx, const LexSrc *src, const u8 *p,
                                    bool *open) {
+  // The block path: 64 bytes at a time while 65 are readable, the end found
+  // as a * whose next byte is /, and the line ends before it from the line
+  // feed mask. A comment line that starts with ** costs nothing extra, as it
+  // does on the byte-wise path below, which stops at every *. A block with a
+  // lone \r, a NUL or a possible splice before the end goes byte-wise up to
+  // that byte.
+  const ScanTable *tab = &lx->comment[src->qq];
+  const u8 *slow_until = p;
   for (;;) {
+    if (p >= slow_until && src->end - p >= 65) {
+      ScanMasks m;
+      scan_classify64(p, tab, &m);
+      u64 star = m.bits[0], slash = m.bits[1];
+      u64 lf = m.bits[2] & ~m.bits[3], cr = m.bits[2] & m.bits[3];
+      u64 next_lf = (lf >> 1) | ((u64)(p[64] == '\n') << 63);
+      u64 next_slash = (slash >> 1) | ((u64)(p[64] == '/') << 63);
+      // A \r before a \n is the \n's line end; another one is hard
+      u64 hard = (m.bits[3] & ~m.bits[2]) | (cr & ~next_lf);
+      u64 close = star & next_slash;
+      u64 before = close != 0 ? (close & (0 - close)) - 1 : ~(u64)0;
+      u64 stop = hard & before;
+      if (stop == 0) {
+        for (u64 l = lf & before; l != 0; l &= l - 1) {
+          lex_newline(lx, src, p + bits_ctz64(l) + 1);
+        }
+        if (close != 0) {
+          return p + bits_ctz64(close) + 2;
+        }
+        p += 64;
+        continue;
+      }
+      slow_until = p + bits_ctz64(stop) + 1;
+    }
     p = scan_skip_to(p, &lx->block_comment);
     u8 c = *p;
     if (c == '*') {
