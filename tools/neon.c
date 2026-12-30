@@ -35,6 +35,18 @@ static Proto *protos;
 static size_t proto_count, proto_cap;
 static int keep_helpers; // <arm_acle.h>'s intrinsics are named __x
 
+// A copy of s[0..n), for strndup, which C11 does not have
+static char *copy(const char *s, size_t n) {
+  char *c = malloc(n + 1);
+  if (c == NULL) {
+    fprintf(stderr, "neon: out of memory\n");
+    exit(1);
+  }
+  memcpy(c, s, n);
+  c[n] = 0;
+  return c;
+}
+
 static char *read_all(const char *path) {
   FILE *f = fopen(path, "rb");
   if (f == NULL) {
@@ -76,7 +88,7 @@ static void add_proto(const char *name, size_t name_len, const char *text) {
   for (size_t i = 0; i < proto_count; i++) {
     if (strlen(protos[i].name) == name_len && memcmp(protos[i].name, name, name_len) == 0) {
       free(protos[i].text);
-      protos[i].text = strdup(text);
+      protos[i].text = copy(text, strlen(text));
       return;
     }
   }
@@ -84,8 +96,8 @@ static void add_proto(const char *name, size_t name_len, const char *text) {
     proto_cap = proto_cap ? proto_cap * 2 : 1024;
     protos = realloc(protos, proto_cap * sizeof(Proto));
   }
-  protos[proto_count].name = strndup(name, name_len);
-  protos[proto_count].text = strdup(text);
+  protos[proto_count].name = copy(name, name_len);
+  protos[proto_count].text = copy(text, strlen(text));
   proto_count++;
 }
 
