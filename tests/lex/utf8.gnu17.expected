@@ -1,0 +1,6 @@
+1:1 identifier B café
+1:7 punct S =
+1:9 string S "ü"
+1:13 punct - ;
+1:15 identifier S 中文
+1:22 identifier S x

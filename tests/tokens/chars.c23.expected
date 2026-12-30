@@ -1,0 +1,60 @@
+1:1 char B 'a' | plain value=97
+1:5 char S '\n' | plain value=10
+1:10 char S '\t' | plain value=9
+1:15 char S '\0' | plain value=0
+1:20 char S '\'' | plain value=39
+1:25 char S '\"' | plain value=34
+1:30 char S '\?' | plain value=63
+1:35 char S '\\' | plain value=92
+1:40 char S '\a' | plain value=7
+1:45 char S '\b' | plain value=8
+1:50 char S '\f' | plain value=12
+1:55 char S '\r' | plain value=13
+1:60 char S '\v' | plain value=11
+2:1 char B '\x41' | plain value=65
+2:8 char S '\x0041' | plain value=65
+2:17 char S '\x100' | error=escape-range@1
+2:25 char S '\x' | error=no-hex-digits@1
+2:30 char S '\101' | plain value=65
+2:37 char S '\377' | plain value=-1
+2:44 char S '\400' | error=escape-range@1
+2:51 char S '\1234' | plain value=21300 warn=multichar
+3:1 char B 'ab' | plain value=24930 warn=multichar
+3:6 char S 'abcd' | plain value=1633837924 warn=multichar
+3:13 char S 'abcde' | plain value=1650680933 warn=multichar,char-too-long
+3:21 char S '' | error=empty-char@0
+3:24 char S '\q' | plain value=113 warn=unknown-escape
+3:29 char S '\e' | plain value=27 uses=escape-e
+3:34 char S '\E' | plain value=27 uses=escape-e
+3:39 char S 'é' | plain value=50089 warn=multichar
+3:44 char S '\u00e9' | plain value=50089 warn=multichar
+3:53 char S '\u0041' | plain value=65
+3:62 char S '\U0001F600' | plain value=-257976192 warn=multichar
+3:75 char S '\u0024' | plain value=36
+4:1 char B u8'a' | u8 value=97
+4:7 char S u8'é' | error=char-range@3
+4:14 char S u8'\u00e9' | error=char-range@3
+4:25 char S u8'\xff' | u8 value=255
+4:34 char S u8'ab' | error=char-too-long@2
+5:1 char B u'a' | u value=97
+5:6 char S u'é' | u value=233
+5:12 char S u'😀' | error=char-range@2
+5:20 char S u'\uffff' | u value=65535
+5:30 char S u'\U0001F600' | error=char-range@2
+5:44 char S u'\xffff' | u value=65535
+5:54 char S u'\x10000' | error=escape-range@2
+6:1 char B U'a' | U value=97
+6:6 char S U'😀' | U value=128512
+6:14 char S U'\U0010FFFF' | U value=1114111
+6:28 char S U'\U00110000' | error=bad-ucn@2
+6:42 char S U'\ud800' | error=bad-ucn@2
+6:52 char S U'\xffffffff' | U value=4294967295
+6:66 char S U'ab' | error=char-too-long@1
+7:1 char B L'a' | L value=97
+7:6 char S L'é' | L value=233
+7:12 char S L'😀' | L value=128512
+7:20 char S L'\xffffffff' | L value=-1
+7:34 char S L'ab' | error=char-too-long@1
+8:1 char B '\u12' | error=bad-ucn@1
+8:8 char S '\U1234567' | error=bad-ucn@1
+8:20 char S '\ud800' | error=bad-ucn@1

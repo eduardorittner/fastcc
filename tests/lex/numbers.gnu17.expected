@@ -1,0 +1,16 @@
+1:1 number B 1
+1:2 char - '000'
+1:7 number - 000
+1:11 number S 0x1p-3
+1:18 number S 1e+5
+1:23 number S .5e-1
+1:29 number S 0b1010
+1:36 number S 1.2.3
+1:42 number S 1..2
+1:47 number S 08
+1:50 number S 1_000
+1:56 number S 0x1P+
+1:62 number S 1
+1:63 char - 'a 1'
+1:68 other - '2
+1:68 diag unterminated-char

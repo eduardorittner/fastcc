@@ -1,0 +1,36 @@
+1:1 punct B ?
+1:2 punct - ?
+1:3 punct - =
+1:4 identifier - define
+1:11 identifier S X
+1:13 punct S ?
+1:14 punct - ?
+1:15 punct - (
+1:17 punct S ?
+1:18 punct - ?
+1:19 punct - )
+1:21 punct S ?
+1:22 punct - ?
+1:23 punct - <
+1:25 punct S ?
+1:26 punct - ?
+1:27 punct - >
+1:29 punct S ?
+1:30 punct - ?
+1:31 punct - !
+1:33 punct S ?
+1:34 punct - ?
+1:35 other - ' ??- 
+2:1 string B "a??/"
+2:7 identifier - b
+2:8 other - " c
+3:1 identifier B int
+3:5 identifier S x
+3:6 punct - ?
+3:7 punct - ?
+3:8 punct - /
+4:1 identifier B y
+4:2 punct - ;
+6:1 identifier B continued
+1:35 diag unterminated-char
+2:8 diag unterminated-string

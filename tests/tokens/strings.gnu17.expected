@@ -1,0 +1,34 @@
+1:1 string B "ab" "cd" | plain units=5 data=61 62 63 64 00
+1:10 punct - ;
+2:1 string B "" "\n\t\0\x41\101\e" | plain units=7 data=0a 09 00 41 41 1b 00 uses=escape-e
+2:22 punct - ;
+3:1 string B u8"é" "\u00e9" "😀" | u8 units=9 data=c3 a9 c3 a9 f0 9f 98 80 00
+3:23 punct - ;
+4:1 string B u"a" "é😀" u"\U0001F600" | u units=7 data=0061 00e9 d83d de00 d83d de00 0000
+4:28 punct - ;
+5:1 string B U"a" "é" U"😀" | U units=4 data=00000061 000000e9 0001f600 00000000
+5:18 punct - ;
+6:1 string B L"a" "😀" L"b" | L units=4 data=00000061 0001f600 00000062 00000000
+6:17 punct - ;
+7:1 string B "a" L"b" "c" | L units=4 data=00000061 00000062 00000063 00000000
+7:13 punct - ;
+8:1 string B u"a" U"b" | error=mixed-prefixes@1:0
+8:10 punct - ;
+9:1 string B u8"a" L"b" | error=mixed-prefixes@1:0
+9:11 punct - ;
+10:1 string B "\x100" | error=escape-range@0:1
+10:8 punct - ;
+11:1 string B u"\x10000" | error=escape-range@0:2
+11:11 punct - ;
+12:1 string B "\x" | error=no-hex-digits@0:1
+12:5 punct - ;
+13:1 string B "\u0041" | error=bad-ucn@0:1
+13:9 punct - ;
+14:1 string B "\ud800" | error=bad-ucn@0:1
+14:9 punct - ;
+15:1 string B "\U00110000" | error=bad-ucn@0:1
+15:13 punct - ;
+16:1 string B u"\xff" "q" | u units=3 data=00ff 0071 0000
+17:6 punct - ;
+18:1 string B "a\qb" | plain units=4 data=61 71 62 00 warn=unknown-escape
+18:7 punct - ;

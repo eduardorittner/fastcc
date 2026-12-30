@@ -1,0 +1,6 @@
+1:1 identifier B int
+1:5 identifier S a
+1:6 punct - ;
+1:7 other - \
+1:7 diag stray-byte 0x5c
+1:8 diag no-newline

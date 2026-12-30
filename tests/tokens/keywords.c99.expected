@@ -1,0 +1,88 @@
+1:1 keyword B auto
+1:6 keyword S break
+1:12 keyword S case
+1:17 keyword S char
+1:22 keyword S const
+1:28 keyword S continue
+1:37 keyword S default
+1:45 keyword S do
+1:48 keyword S double
+1:55 keyword S else
+1:60 keyword S enum
+1:65 keyword S extern
+2:1 keyword B float
+2:7 keyword S for
+2:11 keyword S goto
+2:16 keyword S if
+2:19 keyword S inline
+2:26 keyword S int
+2:30 keyword S long
+2:35 keyword S register
+2:44 keyword S restrict
+2:53 keyword S return
+2:60 keyword S short
+2:66 keyword S signed
+3:1 keyword B sizeof
+3:8 keyword S static
+3:15 keyword S struct
+3:22 keyword S switch
+3:29 keyword S typedef
+3:37 keyword S union
+3:43 keyword S unsigned
+3:52 keyword S void
+3:57 keyword S volatile
+3:66 keyword S while
+4:1 keyword B _Alignas
+4:10 keyword S _Alignof
+4:19 keyword S _Atomic
+4:27 keyword S _BitInt
+4:35 keyword S _Bool
+4:41 keyword S _Complex
+4:50 keyword S _Decimal128
+4:62 keyword S _Decimal32
+5:1 keyword B _Decimal64
+5:12 keyword S _Generic
+5:21 keyword S _Imaginary
+5:32 keyword S _Noreturn
+5:42 keyword S _Static_assert
+5:57 keyword S _Thread_local
+6:1 identifier B alignas
+6:9 identifier S alignof
+6:17 identifier S bool
+6:22 identifier S constexpr
+6:32 identifier S false
+6:38 identifier S nullptr
+6:46 identifier S static_assert
+6:60 identifier S thread_local
+6:73 identifier S true
+7:1 identifier B typeof
+7:8 identifier S typeof_unqual
+7:22 identifier S asm
+7:26 keyword S __asm | asm
+7:32 keyword S __asm__ | asm
+7:40 keyword S __attribute | __attribute__
+7:52 keyword S __attribute__
+8:1 keyword B __auto_type
+8:13 keyword S __alignof | __alignof__
+8:23 keyword S __alignof__
+8:35 keyword S __builtin_offsetof
+8:54 keyword S __const | const
+8:62 keyword S __const__ | const
+9:1 keyword B __extension__
+9:15 keyword S __inline | inline
+9:24 keyword S __inline__ | inline
+9:35 keyword S __int128
+9:44 keyword S __label__
+9:54 keyword S __restrict | restrict
+9:65 keyword S __restrict__ | restrict
+10:1 keyword B __signed | signed
+10:10 keyword S __signed__ | signed
+10:21 keyword S __thread
+10:30 keyword S __typeof | typeof
+10:39 keyword S __typeof__ | typeof
+10:50 keyword S __volatile | volatile
+10:61 keyword S __volatile__ | volatile
+11:1 identifier B include
+11:9 identifier S define
+11:16 identifier S __has_include
+11:30 identifier S main
