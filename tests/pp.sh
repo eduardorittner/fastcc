@@ -81,6 +81,8 @@ for run in in-process server; do
   else
     fail=$((fail + 1))
     echo "FAIL pp --fastcc-time $run"
+    diff time.out recursion.expected | head -5
+    cat time.err
   fi
   rm -f time.out time.err
   unset FASTCC_NO_SERVER
