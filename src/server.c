@@ -517,7 +517,7 @@ static void driver_time_line(Buf *b, const char *name, u64 ns, u64 total,
 // with more than one thread they can exceed the request's wall time.
 static void driver_time_report(PlatformFile err, const DriverTimes *t) {
   Buf b;
-  BufInit(&b, 2048);
+  BufInit(&b, DRIVER_OUT_RESERVE); // a reservation; it commits what it uses
   char head[200];
   int n = snprintf(head, sizeof(head),
                    "fastcc: time: %u input%s, %u thread%s; files: %llu from "
