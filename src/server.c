@@ -89,6 +89,7 @@ typedef enum {
   DRIVER_DUMP_TOKENS, // -dump-tokens
   DRIVER_BENCH,       // --fastcc-lex-bench
   DRIVER_PREPROCESS,  // -E
+  DRIVER_SYNTAX,      // -fsyntax-only
 } DriverAction;
 
 typedef struct {
@@ -149,6 +150,7 @@ bool driver_init(void) {
   }
   cache_init(&driver_cache);
   pp_global_init();
+  ps_global_init();
   return true;
 }
 
@@ -207,7 +209,7 @@ typedef struct {
   u64 bytes, tokens, lines;
   // Time this job spent, by stage: opening, reading, hashing and looking up
   // files; lexing; preprocessing, without the loads it caused; and printing
-  u64 io_ns, lex_ns, pp_ns, print_ns;
+  u64 io_ns, lex_ns, pp_ns, print_ns, parse_ns;
 } DriverFile;
 
 #define DRIVER_READ_TRIES 3 // reads of a file that keeps changing meanwhile
@@ -427,6 +429,46 @@ static void driver_pp_file(WorkCtx *ctx, DriverFile *f) {
   pp_release(pp);
 }
 
+// Parses and checks one input, for -fsyntax-only
+static void driver_syntax_file(WorkCtx *ctx, DriverFile *f) {
+  DriverLex *dl = f->dl;
+  const DriverOptions *opt = dl->opt;
+  DriverLocal *d = driver_local(ctx);
+  lex_set_features(&d->lx, dl->features);
+  DriverLoad load = {.ctx = ctx, .f = f, .d = d};
+  PP *pp = pp_acquire();
+  pp->load = driver_load;
+  pp->load_ctx = &load;
+  pp->lx = &d->lx;
+  pp->idents = &driver_idents;
+  pp->dirs = &dl->dirs;
+  Parser *ps = ps_acquire();
+  u64 loads = f->io_ns + f->lex_ns;
+  u64 t0 = platform_time_ns();
+  bool begun = pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd);
+  u64 t1 = platform_time_ns();
+  if (begun && ps != NULL) {
+    ps_unit(ps, pp, opt->time);
+  }
+  u64 t2 = platform_time_ns();
+  u64 loaded = f->io_ns + f->lex_ns - loads;
+  // Untimed, the preprocessor's time is counted as the parser's
+  u64 pp_ns = (t1 - t0) + (ps != NULL ? ps->pp_ns : 0);
+  u64 total = t2 - t0;
+  pp_ns = pp_ns > loaded ? pp_ns - loaded : 0;
+  f->pp_ns += pp_ns;
+  f->parse_ns += total > pp_ns + loaded ? total - pp_ns - loaded : 0;
+  BufAppend(&f->err, pp->diag.data, pp->diag.len);
+  if (pp->errors > 0 || pp->fatal || ps == NULL) {
+    f->error = ps == NULL ? "out of memory" : "";
+  }
+  if (ps != NULL) {
+    ps_release(ps);
+  }
+  pp_end(pp);
+  pp_release(pp);
+}
+
 static void driver_lex_file(WorkCtx *ctx, void *arg) {
   DriverFile *f = arg;
   DriverLex *dl = f->dl;
@@ -434,6 +476,10 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
   const char *input = dl->inputs[f->input];
   if (opt->action == DRIVER_PREPROCESS) {
     driver_pp_file(ctx, f);
+    return;
+  }
+  if (opt->action == DRIVER_SYNTAX) {
+    driver_syntax_file(ctx, f);
     return;
   }
   DriverLocal *d = driver_local(ctx);
@@ -493,7 +539,7 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
 
 // Where a request's time went, for --fastcc-time
 typedef struct {
-  u64 io, lex, pp, print;      // summed over the jobs
+  u64 io, lex, pp, print, parse; // summed over the jobs
   u64 setup, write, request;   // on the request's thread
   u32 files, threads;
   u64 cached, read; // files taken from the cache, and read and lexed
@@ -526,13 +572,16 @@ static void driver_time_report(PlatformFile err, const DriverTimes *t) {
                    t->threads == 1 ? "" : "s", (unsigned long long)t->cached,
                    (unsigned long long)t->read);
   BufAppend(&b, head, (u64)n);
-  u64 jobs = t->io + t->lex + t->pp + t->print;
+  u64 jobs = t->io + t->lex + t->pp + t->print + t->parse;
   driver_time_line(&b, "files", t->io, jobs,
                    "open, stat, read, hash, cache lookups");
   driver_time_line(&b, "lex", t->lex, jobs, "");
   if (t->pp != 0 || t->print != 0) {
     driver_time_line(&b, "preprocess", t->pp, jobs, "without the loads above");
     driver_time_line(&b, "print", t->print, jobs, "-E text or -dM");
+  }
+  if (t->parse != 0) {
+    driver_time_line(&b, "parse", t->parse, jobs, "parse and check");
   }
   driver_time_line(&b, "jobs", jobs, 0, "the above, summed over threads");
   driver_time_line(&b, "setup", t->setup, 0, "options, before the first job");
@@ -548,7 +597,7 @@ static void driver_lex_start(WorkCtx *ctx, DriverFile *f, u32 input) {
   f->hit = false;
   f->bytes = f->tokens = f->lines = 0;
   f->cached = f->read = 0;
-  f->io_ns = f->lex_ns = f->pp_ns = f->print_ns = 0;
+  f->io_ns = f->lex_ns = f->pp_ns = f->print_ns = f->parse_ns = 0;
   BufReset(&f->out);
   BufReset(&f->err);
   work_submit(ctx->pool, ctx, &f->group, WORK_JOB, driver_lex_file, f);
@@ -589,7 +638,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
 
   i32 status = 0;
   u64 bytes = 0, tokens = 0, lines = 0, files_ok = 0, hits = 0;
-  u64 lex_ns = 0, io_ns = 0, pp_ns = 0, print_ns = 0; // summed over the jobs
+  u64 lex_ns = 0, io_ns = 0, pp_ns = 0, print_ns = 0, parse_ns = 0; // summed over the jobs
   u64 cached = 0, read = 0;
   u64 t0 = platform_time_ns();
   u32 next = 0;
@@ -609,7 +658,8 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
       }
       status = 1;
     }
-    if (f->error == NULL || opt->action == DRIVER_PREPROCESS) {
+    if (f->error == NULL || opt->action == DRIVER_PREPROCESS ||
+        opt->action == DRIVER_SYNTAX) {
       files_ok++;
       hits += f->hit;
       bytes += f->bytes;
@@ -626,6 +676,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
     io_ns += f->io_ns;
     pp_ns += f->pp_ns;
     print_ns += f->print_ns;
+    parse_ns += f->parse_ns;
     cached += f->cached;
     read += f->read;
     if (next < count) {
@@ -657,6 +708,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
                          .lex = lex_ns,
                          .pp = pp_ns,
                          .print = print_ns,
+                         .parse = parse_ns,
                          .setup = t0 - opt->start_ns,
                          .write = dl->write_ns,
                          .request = platform_time_ns() - opt->start_ns,
@@ -918,6 +970,8 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
       }
     } else if (strcmp(arg, "-E") == 0) {
       opt.action = DRIVER_PREPROCESS;
+    } else if (strcmp(arg, "-fsyntax-only") == 0) {
+      opt.action = DRIVER_SYNTAX;
     } else if (strcmp(arg, "-dM") == 0) {
       opt.dump_macros = true;
     } else if (strcmp(arg, "-P") == 0) {
@@ -981,7 +1035,7 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
   }
   opt.pp.dialect = opt.dialect;
   opt.pp.features = lex_features(opt.dialect);
-  opt.pp.events = opt.markers;
+  opt.pp.events = opt.markers && opt.action == DRIVER_PREPROCESS;
   driver_pp_finish(ctx->arena, req, &pp, &opt.pp);
   PlatformFile out = req->out;
   if (output != NULL && strcmp(output, "-") != 0) {

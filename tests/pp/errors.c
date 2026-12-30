@@ -30,7 +30,7 @@
 #error an error
 #line x
 #include
-#include <missing.h>
+// a missing header is fatal: missing.c
 #define T(a, b) a b
 T(1)
 T(1, 2, 3)

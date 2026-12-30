@@ -1,0 +1,6 @@
+initializers.c:7:16: error: initializer element is not a compile-time constant
+initializers.c:10:18: error: field designator 'c' does not refer to any field in type 'struct P'
+initializers.c:11:36: error: use of address-of-label extension outside of a function body
+initializers.c:12:9: error: use of undeclared identifier 'undeclared_after_list'
+initializers.c:13:6: error: incompatible integer to pointer conversion initializing 'int *' with an expression of type 'int'
+exit 1

@@ -25,7 +25,6 @@ errors.c:29:2: warning: a warning
 errors.c:30:2: error: an error
 errors.c:31:7: error: #line directive requires a positive integer argument
 errors.c:32:9: error: expected "FILENAME" or <FILENAME>
-errors.c:33:10: error: 'missing.h' file not found
 errors.c:35:1: error: too few arguments provided to function-like macro invocation
 errors.c:36:1: error: too many arguments provided to function-like macro invocation
 errors.c:38:13: warning: from pragma

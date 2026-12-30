@@ -16,6 +16,17 @@ Speed: Clang takes 133 ms for `-E` on `sqlite3.c` and 313 ms for `-fsyntax-only`
 
 Syntax-only parity comes before VISION.md's first milestone, a thin slice from source to a signed executable, because even hello world needs all of `<stdio.h>` to parse: declarations, attributes, records, enums, and the bodies of `static inline` functions with their statements and expressions. IR and the debug backend follow this plan.
 
+## Status
+
+The exit test is met.
+
+- **Corpus.** 3786 of the 3789 files agree with Clang on exit status and on every error's location and severity. In the other three, Clang's errors come from its own x86 headers (`intrin.h`, `nmmintrin.h`, `immintrin.h`) at paths inside Clang's installation, which fastcc cannot report.
+- **Layout.** Clang and fastcc agree on 6533 sizes, alignments and field offsets: every complete record and typedef in 46 SDK headers, `<arm_neon.h>` included. The exception is the FP8 types (`mfloat8*`, `fpm_t`), which fastcc does not have yet.
+- **Speed.** `sqlite3.c` takes 41.5 ms with a warm server and 76 ms with no cache, against Clang's 311 ms.
+- **Tests.** `tests/parse/` holds the hand-written error tests. `tests/parse.sh FASTCC --clang` checks them against Clang.
+
+Clang's typo correction is matched: what it looks for depends on where the name is, at most 50 corrections per file. `<arm_neon.h>` and `<arm_acle.h>` are built in. `tools/neon.c` generates them, as prototypes, from Clang's own headers.
+
 ## Data structures
 
 ### Token feed

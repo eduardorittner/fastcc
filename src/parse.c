@@ -1,0 +1,8463 @@
+/*
+ * parse.c is the parser: it reads the preprocessor's tokens, resolves names
+ * and checks types, one top-level declaration at a time. For now it ends
+ * there, as -fsyntax-only does; IR comes next, built by these same
+ * functions, as VISION.md describes.
+ *
+ * Tokens
+ *
+ * The parser pulls tokens from pp_next and keeps a few ahead, which is all C
+ * needs: one token of lookahead, two for a label. Identifiers that are
+ * keywords in the dialect become keyword tokens as they arrive: their payload
+ * stays the identifier id, as spelled, and aux holds the canonical keyword,
+ * so __inline__ and inline both read as ID_INLINE. Pragmas come as a line of
+ * tokens starting with a # marked PP_PRAGMA; the parser runs the ones that
+ * change code, such as #pragma pack, and drops the rest.
+ *
+ * Names
+ *
+ * Each namespace is a flat array indexed by identifier id: one for ordinary
+ * identifiers, one for tags. An entry is the index of the declaration the
+ * name means in the current scope. Binding a name records its previous entry
+ * in an undo log, and leaving a scope restores the entries its part of the
+ * log recorded, so a lookup is one load and a scope costs only what it
+ * declares. The arrays are reserved for every identifier id and touched
+ * sparsely; the operating system backs only the pages used.
+ *
+ * Expressions
+ *
+ * Parsing an expression returns an Operand: its type and what is known about
+ * its value. A value known when parsing, an integer, a floating value or an
+ * address such as &x + 4, is folded as it is built, so array sizes, case
+ * labels, enumerators and static initializers need no separate evaluator.
+ *
+ * Diagnostics
+ *
+ * Errors are reported where Clang reports them, with Clang's severity, so
+ * that the two compilers can be compared over real projects; the wording is
+ * our own. A token from a macro's body is reported at the invocation, one
+ * from a macro argument where the argument was written, which is the
+ * location each token already carries.
+ */
+
+// --------------------------------------
+// Tokens
+
+// A token kind past the preprocessor's: an identifier that is a keyword
+enum { PS_TOK_KW = PP_TOK_KIND_COUNT };
+
+_Static_assert(PS_TOK_KW < 256, "token kinds fit in a byte");
+
+#define PS_LOOK 8 // tokens read ahead, a power of 2
+#define PS_ERROR_LIMIT 20
+#define PS_NAMES_RESERVE ((u64)IDENT_MAX * 4)
+#define PS_BUF_RESERVE ((u64)1 << 32)
+
+// --------------------------------------
+// Declarations
+
+typedef enum {
+  DK_NONE,
+  DK_VAR,
+  DK_FUNC,
+  DK_TYPEDEF,
+  DK_ENUM_CONST,
+  DK_PARAM,
+} DeclKind;
+
+typedef enum {
+  SC_NONE,
+  SC_TYPEDEF,
+  SC_EXTERN,
+  SC_STATIC,
+  SC_AUTO,
+  SC_REGISTER,
+  SC_PRIVATE_EXTERN,
+} StorageClass;
+
+enum {
+  DF_DEFINED = 1 << 0,  // a function with a body, a variable with an initializer
+  DF_INLINE = 1 << 1,
+  DF_IMPLICIT = 1 << 2, // a function called before any declaration
+  DF_BUILTIN = 1 << 3,  // a builtin function, declared on first use
+  DF_TENTATIVE = 1 << 4,
+  DF_OVERLOADABLE = 1 << 5,
+  DF_UNAVAILABLE = 1 << 6,
+  DF_THREAD = 1 << 7,
+  DF_INVALID = 1 << 8, // its type had an error: uses of it say nothing more
+  DF_CONST_INIT = 1 << 9, // a const integer with a constant initializer
+};
+
+typedef enum {
+  LINK_NONE,
+  LINK_INTERNAL,
+  LINK_EXTERNAL,
+} Linkage;
+
+typedef struct {
+  u32 name;
+  TypeId type;
+  u32 loc;
+  u8 kind;
+  u8 storage;
+  u8 linkage;
+  u8 spare8;
+  u16 flags;
+  u32 depth;  // the scope it was declared in
+  u32 shadow; // the declaration the name meant before it
+  i64 value;  // an enumerator's value
+  u32 builtin; // a builtin function's index in PS_BUILTINS, plus 1
+  u32 spare;
+} Decl;
+
+typedef struct {
+  TypeId type;
+  u32 name;
+  u32 loc;
+  u32 depth;
+  u32 shadow;
+} TagBind;
+
+typedef struct {
+  u32 name;
+  u32 prev;
+  u32 ns; // 0: ordinary, 1: tag
+} Undo;
+
+// A label in the function being parsed
+typedef struct {
+  u32 loc;      // where it was defined, or first used
+  bool defined;
+  bool used;
+} Label;
+
+// --------------------------------------
+// Attributes
+
+enum {
+  AT_PACKED = 1 << 0,
+  AT_TRANSPARENT_UNION = 1 << 1,
+  AT_NORETURN = 1 << 2,
+  AT_OVERLOADABLE = 1 << 3,
+  AT_UNAVAILABLE = 1 << 4,
+  AT_ALIGNED = 1 << 5, // an aligned attribute or _Alignas was seen
+  AT_WEAK = 1 << 6,
+  AT_MAY_ALIAS = 1 << 7,
+  AT_ANY = 1 << 8, // any attribute at all
+};
+
+typedef struct {
+  u32 flags;
+  u32 aligned;     // bytes
+  u32 vector_size; // bytes
+  u32 ext_vector;  // elements
+  u8 mode;         // a PsMode
+  u32 cleanup;     // the cleanup function's identifier
+} Attrs;
+
+typedef enum {
+  MODE_NONE,
+  MODE_QI,
+  MODE_HI,
+  MODE_SI,
+  MODE_DI,
+  MODE_TI,
+  MODE_SF,
+  MODE_DF,
+  MODE_WORD,
+  MODE_POINTER,
+} PsMode;
+
+// --------------------------------------
+// Operands
+
+typedef enum {
+  OK_ERROR, // an error was reported: nothing more is said about it
+  OK_RVAL,  // a value known only when the program runs
+  OK_LVAL,  // an object or a function; sym and v.i give its address if known
+  OK_CONST, // an arithmetic value known now: v.i, v.u or v.f
+  OK_ADDR,  // a pointer whose value is known now: sym and the offset v.i
+} OperandKind;
+
+enum {
+  OF_ICE = 1 << 0,       // an integer constant expression in C's terms
+  OF_ADDR_KNOWN = 1 << 1, // an lvalue whose address is known now
+  OF_BITFIELD = 1 << 2,
+  OF_STRING = 1 << 3,    // a string literal
+  OF_ANY = 1 << 4,       // from something not modelled: converts silently
+  OF_NPC = 1 << 5,       // a null pointer constant
+  OF_REGISTER = 1 << 6,  // an lvalue declared register
+  OF_PAREN = 1 << 7,     // in parentheses
+  OF_RUNTIME = 1 << 8,   // depends on what an object holds or a call returns
+};
+
+typedef struct {
+  TypeId type;
+  u8 kind;
+  u8 bit_width;
+  u16 flags;
+  u32 sym; // an address's symbol: a declaration index, or 0 for an absolute
+           // address, or PS_SYM_STRING
+  union {
+    i64 i;
+    u64 u;
+    double f;
+  } v;
+  u32 loc; // where the expression starts
+  u32 decl; // the declaration an identifier named, or 0
+} Operand;
+
+#define PS_SYM_STRING UINT32_MAX // a string literal's storage
+
+// --------------------------------------
+// The parser
+
+// A scope's place in the undo log, and the switch or loop it is in
+typedef struct {
+  u32 undo;
+  u32 kind;
+} Scope;
+
+typedef struct {
+  u32 start;  // first case value in cases
+  bool has_default;
+  TypeId type; // the controlling expression's promoted type
+} SwitchCtx;
+
+typedef struct {
+  PP *pp;
+  TypeTable tt;
+  const Target *target;
+  KeywordTable kw;
+  Dialect dialect;
+  LitConfig lits;
+  const IdentTable *idents;
+
+  // Tokens
+  PPToken tok;   // the current token
+  PPToken prev;  // the one before it
+  PPToken look[PS_LOOK];
+  u32 look_head, look_count;
+  bool stop;     // too many errors, or the preprocessor's fatal error
+  u32 errors;
+
+  // Names
+  u32 *ord;  // ordinary namespace: identifier id to declaration index
+  u32 *tags; // tag namespace: identifier id to tag binding index
+  Label *labels; // labels of the function being parsed, by identifier id
+  Buf decls;  // Decl, index 0 unused
+  Buf tagbs;  // TagBind, index 0 unused
+  Buf undo;   // Undo
+  Buf scopes; // Scope
+  Buf label_ids; // u32: labels touched in this function
+  u32 depth;  // 0: file scope
+
+  // Declarations being parsed
+  Buf params;  // u32 pairs of parameter type and declaration, for declarators
+  Buf derivs;  // PsDeriv, for declarators
+  Buf drafts;  // FieldDraft, for record bodies
+  Buf cases;   // i64 pairs of case ranges, for switches
+  Buf switches; // SwitchCtx
+  Buf strings;  // string literal bytes, scratch
+  Buf scratch;  // literal decoding
+
+  // The function being parsed
+  TypeId fn_ret;
+  u32 fn_decl;
+  bool in_fn;
+  bool in_block; // a block literal's body: returns are not checked
+  bool implicit_pending; // the next declarator's type has no specifier
+  bool invalid_pending;  // the next declarator's specifiers had an error
+  bool init_const;       // the last scalar initializer was a constant
+  bool maybe_cast;       // the next primary starts a parenthesized expression
+  u32 typos;             // typo corrections tried, which Clang caps at 50
+  u32 typo_failed;       // where the last one failed: it is not tried again
+  u32 loops;    // loops around the statement being parsed
+  u32 breaks;   // loops and switches around it
+
+  // #pragma pack
+  u32 pack;     // bytes, or 0
+  u32 pack_stack[64];
+  u32 pack_depth;
+
+  Buf builtin_names; // u32: builtins bound at file scope without an undo
+  Buf implicits;     // u32: implicitly declared functions, which Clang
+                     // remembers at file scope when their block ends
+  bool last_dropped;
+  // Tokens are pulled from the preprocessor in batches when timed, so that
+  // the clock is read twice a batch
+  bool timed;
+  u64 pp_ns;
+  PPToken *batch;
+  u32 batch_pos, batch_len;
+  bool batch_eof;
+  u32 stmt_expr_depth;
+  Operand stmt_expr_last; // the last expression statement's value, in ({ })
+} Parser;
+
+// --------------------------------------
+// Tokens
+
+static inline bool ps_is(const Parser *p, u8 kind) {
+  return p->tok.kind == kind;
+}
+
+static inline bool ps_is_kw(const Parser *p, u32 kw) {
+  return p->tok.kind == PS_TOK_KW && p->tok.aux == kw;
+}
+
+static void ps_pragma(Parser *p, PPToken *line, u32 n);
+
+#define PS_BATCH 256
+
+// The preprocessor's next token
+static void ps_pull(Parser *p, PPToken *t) {
+  if (!p->timed) {
+    pp_next(p->pp, t);
+    return;
+  }
+  if (p->batch_pos == p->batch_len) {
+    if (p->batch_eof) {
+      t->kind = PP_TOK_EOF;
+      return;
+    }
+    u64 t0 = platform_time_ns();
+    u32 n = 0;
+    while (n < PS_BATCH) {
+      pp_next(p->pp, &p->batch[n]);
+      if (p->batch[n++].kind == PP_TOK_EOF) {
+        p->batch_eof = true;
+        break;
+      }
+    }
+    p->pp_ns += platform_time_ns() - t0;
+    p->batch_pos = 0;
+    p->batch_len = n;
+  }
+  *t = p->batch[p->batch_pos++];
+}
+
+// The next token from the preprocessor, with keywords told apart and
+// pragmas run
+static void ps_fetch(Parser *p, PPToken *t) {
+  for (;;) {
+    if (p->stop) {
+      t->kind = PP_TOK_EOF;
+      return;
+    }
+    ps_pull(p, t);
+    if (p->pp->fatal) {
+      p->stop = true;
+      t->kind = PP_TOK_EOF;
+      return;
+    }
+    if (t->kind == TOK_IDENT && t->payload < ID_KEYWORD_END) {
+      u8 kw = p->kw.of[t->payload];
+      if (kw != KW_NONE) {
+        t->kind = PS_TOK_KW;
+        t->aux = kw;
+      }
+      return;
+    }
+    if (t->kind == TOK_HASH && (t->flags & PP_PRAGMA)) {
+      PPToken line[64];
+      u32 n = 0;
+      for (;;) {
+        PPToken x;
+        ps_pull(p, &x);
+        if (x.kind == PP_TOK_EOL || x.kind == PP_TOK_EOF) {
+          break;
+        }
+        if (n < 64) {
+          line[n++] = x;
+        }
+      }
+      ps_pragma(p, line, n);
+      continue;
+    }
+    if (t->kind == PP_TOK_ENTER || t->kind == PP_TOK_LEAVE ||
+        t->kind == PP_TOK_EOL) {
+      continue;
+    }
+    return;
+  }
+}
+
+static void ps_advance(Parser *p) {
+  p->prev = p->tok;
+  if (p->look_count > 0) {
+    p->tok = p->look[p->look_head];
+    p->look_head = (p->look_head + 1) & (PS_LOOK - 1);
+    p->look_count--;
+  } else {
+    ps_fetch(p, &p->tok);
+  }
+}
+
+// The token k places after the current one, k >= 1
+static const PPToken *ps_peek(Parser *p, u32 k) {
+  while (p->look_count < k) {
+    ps_fetch(p, &p->look[(p->look_head + p->look_count) & (PS_LOOK - 1)]);
+    p->look_count++;
+  }
+  return &p->look[(p->look_head + k - 1) & (PS_LOOK - 1)];
+}
+
+static bool ps_accept(Parser *p, u8 kind) {
+  if (p->tok.kind == kind) {
+    ps_advance(p);
+    return true;
+  }
+  return false;
+}
+
+static bool ps_accept_kw(Parser *p, u32 kw) {
+  if (ps_is_kw(p, kw)) {
+    ps_advance(p);
+    return true;
+  }
+  return false;
+}
+
+// A token's length in the source, as written
+static u32 ps_tok_len(const Parser *p, const PPToken *t) {
+  if (t->kind == TOK_IDENT || t->kind == PS_TOK_KW) {
+    return StrLen(ident_name(p->idents, t->payload));
+  }
+  if (t->kind >= TOK_LBRACKET && t->kind < TOK_KIND_COUNT) {
+    if (t->payload == 1) {
+      return (u32)strlen(lex_digraph_spelling(t->kind));
+    }
+    return pp_punct_len[t->kind];
+  }
+  if (t->kind == TOK_NUMBER || t->kind == TOK_CHAR || t->kind == TOK_STRING ||
+      t->kind == TOK_OTHER) {
+    u32 len;
+    pp_spelling(p->pp, t, &len);
+    return len;
+  }
+  return 0;
+}
+
+static u32 ps_root_expansion(const Parser *p, u32 e) {
+  while (e != 0) {
+    const PPExpansion *x = &PP_AT(p->pp->expansions, PPExpansion, e);
+    if (x->parent == 0) {
+      return e;
+    }
+    e = x->parent;
+  }
+  return 0;
+}
+
+// Where the token before the current one ends, as Clang finds it for an
+// "expected ';'" error, or LEX_NONE if it has no such place: inside a macro
+// expansion, but at its end
+static u32 ps_prev_end(const Parser *p) {
+  const PPToken *t = &p->prev;
+  if (t->kind == PP_TOK_EOF) {
+    return LEX_NONE;
+  }
+  if (t->expansion == 0) {
+    return t->loc + ps_tok_len(p, t);
+  }
+  u32 root = ps_root_expansion(p, t->expansion);
+  if (p->tok.expansion != 0 && ps_root_expansion(p, p->tok.expansion) == root &&
+      p->tok.kind != PP_TOK_EOF) {
+    return LEX_NONE;
+  }
+  const PPExpansion *x = &PP_AT(p->pp->expansions, PPExpansion, root);
+  const PPMacro *m = pp_macro(p->pp, x->macro);
+  if (x->end_loc == x->loc) {
+    return x->loc + StrLen(ident_name(p->idents, m->name));
+  }
+  return x->end_loc + 1;
+}
+
+// --------------------------------------
+// Diagnostics
+
+static void ps_vdiag(Parser *p, u32 loc, const char *severity, const char *fmt,
+                     va_list ap) {
+  if (p->stop || p->pp->fatal_seen) {
+    return; // after a fatal error, nothing more is reported
+  }
+  // The fatal error takes the place of the limit's last error, as in Clang
+  if (severity[0] == 'e' && p->pp->errors >= PS_ERROR_LIMIT - 1) {
+    pp_diag(p->pp, LEX_NONE, "fatal error", "too many errors emitted, stopping now");
+    p->stop = true;
+    return;
+  }
+  if (severity[0] == 'n' && p->last_dropped) {
+    return; // the note of an error not shown
+  }
+  char msg[1024];
+  vsnprintf(msg, sizeof(msg), fmt, ap);
+  pp_diag(p->pp, loc, severity, "%s", msg);
+  if (severity[0] == 'e') {
+    p->errors++;
+  }
+}
+
+static void ps_error(Parser *p, u32 loc, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  ps_vdiag(p, loc, "error", fmt, ap);
+  va_end(ap);
+}
+
+static void ps_knr_error(Parser *p, u32 loc) {
+  ps_error(p, loc, "a parameter list without types is only allowed in a function definition");
+}
+
+
+static void ps_note(Parser *p, u32 loc, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  ps_vdiag(p, loc, "note", fmt, ap);
+  va_end(ap);
+}
+
+// Reports that what was expected is missing: after the previous token when
+// that has a place, else at the current token, as Clang does
+static void ps_expected_after(Parser *p, const char *what) {
+  u32 end = ps_prev_end(p);
+  ps_error(p, end != LEX_NONE ? end : p->tok.loc, "expected %s", what);
+}
+
+// Reports that what was expected is missing, at the current token
+static void ps_expected(Parser *p, const char *what) {
+  ps_error(p, p->tok.loc, "expected %s", what);
+}
+
+static const char *ps_name(const Parser *p, u32 id) {
+  return (const char *)ident_name(p->idents, id);
+}
+
+// Formats a name for a message: identifiers are internal strings
+#define PS_NAME(p, id) (int)StrLen(ident_name((p)->idents, (id))), ps_name((p), (id))
+
+static const char *ps_type_str(Parser *p, TypeId t, char *buf, u32 cap) {
+  type_print(&p->tt, p->idents, t, buf, cap);
+  return buf;
+}
+
+// Expects a punctuator, reporting it missing after the previous token
+static bool ps_expect(Parser *p, u8 kind) {
+  if (ps_accept(p, kind)) {
+    return true;
+  }
+  char what[16];
+  snprintf(what, sizeof(what), "'%s'", TOK_SPELLINGS[kind]);
+  ps_expected_after(p, what);
+  return false;
+}
+
+// Skips tokens up to one of the kinds in stop, at bracket depth 0. Stops at
+// the token without consuming it, unless consume.
+static void ps_skip_until(Parser *p, u32 stop_mask, bool consume);
+
+enum {
+  SKIP_SEMI = 1 << 0,
+  SKIP_RBRACE = 1 << 1,
+  SKIP_RPAREN = 1 << 2,
+  SKIP_COMMA = 1 << 3,
+  SKIP_RBRACKET = 1 << 4,
+  SKIP_LBRACE = 1 << 5,
+};
+
+static bool ps_skip_stop(const Parser *p, u32 mask) {
+  switch (p->tok.kind) {
+  case TOK_SEMI:
+    return mask & SKIP_SEMI;
+  case TOK_RBRACE:
+    return mask & SKIP_RBRACE;
+  case TOK_RPAREN:
+    return mask & SKIP_RPAREN;
+  case TOK_COMMA:
+    return mask & SKIP_COMMA;
+  case TOK_RBRACKET:
+    return mask & SKIP_RBRACKET;
+  case TOK_LBRACE:
+    return mask & SKIP_LBRACE;
+  default:
+    return false;
+  }
+}
+
+static void ps_skip_until(Parser *p, u32 mask, bool consume) {
+  for (;;) {
+    if (ps_is(p, PP_TOK_EOF)) {
+      return;
+    }
+    if (ps_skip_stop(p, mask)) {
+      if (consume) {
+        ps_advance(p);
+      }
+      return;
+    }
+    switch (p->tok.kind) {
+    case TOK_LPAREN:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RPAREN, true);
+      break;
+    case TOK_LBRACKET:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RBRACKET, true);
+      break;
+    case TOK_LBRACE:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RBRACE, true);
+      break;
+    case TOK_RPAREN:
+    case TOK_RBRACKET:
+    case TOK_RBRACE:
+      // An unmatched closer: Clang stops at it too, unless at depth 0 it
+      // is not wanted
+      if (mask & (SKIP_RPAREN | SKIP_RBRACKET | SKIP_RBRACE)) {
+        ps_advance(p);
+        break;
+      }
+      if (p->tok.kind == TOK_RBRACE) {
+        return;
+      }
+      ps_advance(p);
+      break;
+    default:
+      ps_advance(p);
+      break;
+    }
+  }
+}
+
+// --------------------------------------
+// Names and scopes
+
+static inline Decl *ps_decl(const Parser *p, u32 d) {
+  return &((Decl *)(void *)p->decls.data)[d];
+}
+
+static inline TagBind *ps_tagb(const Parser *p, u32 t) {
+  return &((TagBind *)(void *)p->tagbs.data)[t];
+}
+
+static u32 ps_new_decl(Parser *p, Decl d) {
+  u32 index = (u32)(p->decls.len / sizeof(Decl));
+  BufAppend(&p->decls, &d, sizeof(d));
+  return index;
+}
+
+static void ps_bind(Parser *p, u32 ns, u32 name, u32 index) {
+  u32 *table = ns == 0 ? p->ord : p->tags;
+  Undo u = {.name = name, .prev = table[name], .ns = ns};
+  BufAppend(&p->undo, &u, sizeof(u));
+  table[name] = index;
+}
+
+static void ps_scope_push(Parser *p, u32 kind) {
+  Scope s = {.undo = (u32)(p->undo.len / sizeof(Undo)), .kind = kind};
+  BufAppend(&p->scopes, &s, sizeof(s));
+  p->depth++;
+}
+
+static void ps_scope_pop(Parser *p) {
+  p->scopes.len -= sizeof(Scope);
+  const Scope *s = (const Scope *)(void *)(p->scopes.data + p->scopes.len);
+  const Undo *u = (const Undo *)(void *)p->undo.data;
+  for (u32 k = (u32)(p->undo.len / sizeof(Undo)); k-- > s->undo;) {
+    u32 *table = u[k].ns == 0 ? p->ord : p->tags;
+    table[u[k].name] = u[k].prev;
+  }
+  p->undo.len = (u64)s->undo * sizeof(Undo);
+  p->depth--;
+}
+
+static inline u32 ps_lookup(const Parser *p, u32 name) {
+  return p->ord[name];
+}
+
+// Whether the identifier names a typedef in the current scope
+static bool ps_is_typedef_name(const Parser *p, u32 name) {
+  u32 d = p->ord[name];
+  return d != 0 && ps_decl(p, d)->kind == DK_TYPEDEF;
+}
+
+// --------------------------------------
+// Pragmas
+
+static bool ps_pragma_word(const Parser *p, const PPToken *t, const char *w) {
+  if (t->kind != TOK_IDENT && t->kind != PS_TOK_KW) {
+    return false;
+  }
+  const u8 *s = ident_name(p->idents, t->payload);
+  u32 n = (u32)strlen(w);
+  return StrLen(s) == n && memcmp(s, w, n) == 0;
+}
+
+static u32 ps_pragma_number(Parser *p, const PPToken *t, bool *ok) {
+  *ok = false;
+  if (t->kind != TOK_NUMBER) {
+    return 0;
+  }
+  u32 len;
+  const u8 *sp = pp_spelling(p->pp, t, &len);
+  LitNumber num;
+  lit_number(sp, len, &p->scratch, &num);
+  if (num.status.error != LIT_OK || num.kind != LIT_INT) {
+    return 0;
+  }
+  *ok = true;
+  return (u32)num.value;
+}
+
+// #pragma pack: (n), (), (push[, id][, n]), (pop[, id][, n]), (show)
+static void ps_pragma(Parser *p, PPToken *t, u32 n) {
+  if (n >= 1 && ps_pragma_word(p, &t[0], "pragma")) {
+    t++; // the line starts with the word pragma
+    n--;
+  }
+  if (n < 1 || !ps_pragma_word(p, &t[0], "pack")) {
+    return;
+  }
+  if (n < 3 || t[1].kind != TOK_LPAREN) {
+    return;
+  }
+  u32 i = 2;
+  bool ok;
+  if (t[i].kind == TOK_RPAREN) {
+    p->pack = 0;
+    return;
+  }
+  if (t[i].kind == TOK_NUMBER) {
+    u32 v = ps_pragma_number(p, &t[i], &ok);
+    if (ok) {
+      p->pack = v;
+    }
+    return;
+  }
+  bool push = ps_pragma_word(p, &t[i], "push");
+  bool pop = ps_pragma_word(p, &t[i], "pop");
+  if (!push && !pop) {
+    return;
+  }
+  i++;
+  u32 value = UINT32_MAX;
+  while (i + 1 < n && t[i].kind == TOK_COMMA) {
+    i++;
+    if (t[i].kind == TOK_NUMBER) {
+      u32 v = ps_pragma_number(p, &t[i], &ok);
+      if (ok) {
+        value = v;
+      }
+    }
+    i++;
+  }
+  if (push) {
+    if (p->pack_depth < 64) {
+      p->pack_stack[p->pack_depth++] = p->pack;
+    }
+    if (value != UINT32_MAX) {
+      p->pack = value;
+    }
+  } else {
+    if (p->pack_depth > 0) {
+      p->pack = p->pack_stack[--p->pack_depth];
+    }
+    if (value != UINT32_MAX) {
+      p->pack = value;
+    }
+  }
+}
+
+// --------------------------------------
+// Forward declarations
+
+static void ps_expr(Parser *p, Operand *op);
+static void ps_assign(Parser *p, Operand *op);
+static void ps_cond_expr(Parser *p, Operand *op);
+static void ps_rvalue(Parser *p, Operand *op);
+static bool ps_convert(Parser *p, Operand *op, TypeId to, u32 ctx);
+static bool ps_fold_int(Parser *p, const Operand *op, i64 *out);
+static void ps_compound_stmt(Parser *p, bool new_scope);
+static bool ps_starts_type_name(Parser *p);
+static TypeId ps_type_name(Parser *p);
+static void ps_attributes(Parser *p, Attrs *a);
+static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc);
+static bool ps_builtin_conflicts(Parser *p, u32 name, TypeId t);
+static bool ps_foreign_builtin(Parser *p, u32 name);
+
+// Contexts for implicit conversions, which change the messages
+enum {
+  CV_ASSIGN,
+  CV_INIT,
+  CV_ARG,
+  CV_RETURN,
+  CV_CAST,
+};
+
+// --------------------------------------
+// Declaration specifiers
+
+typedef enum {
+  TS_NONE,
+  TS_VOID,
+  TS_CHAR,
+  TS_INT,
+  TS_FLOAT,
+  TS_DOUBLE,
+  TS_BOOL,
+  TS_INT128,
+  TS_FLOAT16,
+  TS_FP16,
+  TS_BF16,
+  TS_TYPE, // a typedef name, a tag, typeof or __auto_type: in type
+  TS_ERROR,
+} TypeSpecKind;
+
+typedef enum { TW_NONE, TW_SHORT, TW_LONG, TW_LONGLONG } TypeSpecWidth;
+typedef enum { TSIGN_NONE, TSIGN_SIGNED, TSIGN_UNSIGNED } TypeSpecSign;
+
+typedef struct {
+  TypeId type;    // the result, after ps_specs_finish
+  u8 storage;
+  bool thread;
+  bool is_inline;
+  bool noreturn;
+  bool auto_type; // __auto_type: the type comes from the initializer
+  u8 ts, width, sign;
+  bool complex;
+  u32 quals;
+  u32 align;      // _Alignas, bytes
+  Attrs attrs;    // attributes on the declaration
+  u32 loc;        // the first token
+  u32 ts_loc;
+  bool any;       // any specifier at all
+  bool tag_only;  // a struct, union or enum specifier: may declare a tag
+  bool tag_defined;
+  bool anon_record; // an untagged struct or union definition
+  bool implicit_int;
+} DeclSpec;
+
+// Specifier contexts
+enum {
+  DS_FILE,   // file scope
+  DS_BLOCK,  // a declaration in a block
+  DS_PARAM,  // a parameter
+  DS_MEMBER, // a struct or union member
+  DS_TYPE,   // a type name: no storage classes
+};
+
+static const char *ps_ts_name(const DeclSpec *ds) {
+  switch (ds->ts) {
+  case TS_VOID:
+    return "void";
+  case TS_CHAR:
+    return "char";
+  case TS_INT:
+    return "int";
+  case TS_FLOAT:
+    return "float";
+  case TS_DOUBLE:
+    return "double";
+  case TS_BOOL:
+    return "_Bool";
+  case TS_INT128:
+    return "__int128";
+  case TS_FLOAT16:
+    return "_Float16";
+  case TS_FP16:
+    return "__fp16";
+  case TS_BF16:
+    return "__bf16";
+  default:
+    return "type name";
+  }
+}
+
+static void ps_set_ts(Parser *p, DeclSpec *ds, u8 ts, u32 loc) {
+  if (ds->ts != TS_NONE && ds->ts != TS_ERROR) {
+    ps_error(p, loc, "cannot combine with previous '%s' declaration specifier",
+             ps_ts_name(ds));
+    return;
+  }
+  ds->ts = ts;
+  ds->ts_loc = loc;
+}
+
+static bool ps_has_type_spec(const DeclSpec *ds) {
+  return ds->ts != TS_NONE || ds->width != TW_NONE || ds->sign != TSIGN_NONE ||
+         ds->complex;
+}
+
+static void ps_record_spec(Parser *p, DeclSpec *ds, u8 kind, u32 ctx);
+static void ps_enum_spec(Parser *p, DeclSpec *ds, u32 ctx);
+
+// Applies a mode attribute to an integer or floating type
+static TypeId ps_apply_mode(Parser *p, TypeId t, u8 mode, u32 loc) {
+  if (mode == MODE_NONE) {
+    return t;
+  }
+  bool is_signed = type_is_integer(&p->tt, t) ? type_is_signed(&p->tt, t) : true;
+  TypeId q = TY_QUALS(t);
+  switch (mode) {
+  case MODE_QI:
+    return (is_signed ? T_SCHAR : T_UCHAR) | q;
+  case MODE_HI:
+    return (is_signed ? T_SHORT : T_USHORT) | q;
+  case MODE_SI:
+    return (is_signed ? T_INT : T_UINT) | q;
+  case MODE_DI:
+  case MODE_WORD:
+  case MODE_POINTER:
+    return (is_signed ? T_LONG : T_ULONG) | q;
+  case MODE_TI:
+    return (is_signed ? T_INT128 : T_UINT128) | q;
+  case MODE_SF:
+    return T_FLOAT | q;
+  case MODE_DF:
+    return T_DOUBLE | q;
+  default:
+    (void)loc;
+    return t;
+  }
+}
+
+// A copy of type t with another alignment, as an aligned attribute on a
+// typedef makes. It is compatible with t: compatibility compares basic types
+// by kind and records by their tag.
+static TypeId ps_realign(Parser *p, TypeId t, u32 align) {
+  if (align == 0 || align == type_align(&p->tt, t)) {
+    return t;
+  }
+  Type r = *type_rec(&p->tt, t);
+  if (r.kind == TY_FUNC || r.kind == TY_VOID) {
+    return t;
+  }
+  r.align_log2 = (u8)bits_ctz64(align);
+  return types_push(&p->tt, r) | TY_QUALS(t);
+}
+
+// Applies the attributes that change a type: vector_size, ext_vector_type
+// and mode
+static TypeId ps_apply_type_attrs(Parser *p, TypeId t, const Attrs *a, u32 loc) {
+  if (a->mode != MODE_NONE) {
+    t = ps_apply_mode(p, t, a->mode, loc);
+  }
+  if (a->vector_size != 0) {
+    u64 es = type_size(&p->tt, t);
+    if (es == 0 || a->vector_size % es != 0) {
+      ps_error(p, loc, "vector size not an integral multiple of component size");
+    } else {
+      t = type_vector(&p->tt, TY_UNQUAL(t), (u32)(a->vector_size / es)) |
+          TY_QUALS(t);
+    }
+  }
+  if (a->ext_vector != 0) {
+    t = type_vector(&p->tt, TY_UNQUAL(t), a->ext_vector) | TY_QUALS(t);
+  }
+  return t;
+}
+
+// Works out the type the specifiers name
+static void ps_specs_finish(Parser *p, DeclSpec *ds) {
+  TypeId t = T_INT;
+  u32 loc = ds->ts_loc ? ds->ts_loc : ds->loc;
+  switch (ds->ts) {
+  case TS_NONE:
+    t = T_INT;
+    if (ds->width == TW_NONE && ds->sign == TSIGN_NONE && !ds->complex) {
+      ds->implicit_int = true;
+    }
+    if (ds->complex && ds->width == TW_NONE && ds->sign == TSIGN_NONE) {
+      t = T_DOUBLE; // _Complex alone is _Complex double, a GNU extension
+    }
+    break;
+  case TS_VOID:
+    t = T_VOID;
+    break;
+  case TS_CHAR:
+    t = ds->sign == TSIGN_SIGNED     ? T_SCHAR
+        : ds->sign == TSIGN_UNSIGNED ? T_UCHAR
+                                     : T_CHAR;
+    break;
+  case TS_INT:
+    break;
+  case TS_FLOAT:
+    t = T_FLOAT;
+    break;
+  case TS_DOUBLE:
+    t = ds->width == TW_LONG ? T_LDOUBLE : T_DOUBLE;
+    break;
+  case TS_BOOL:
+    t = T_BOOL;
+    break;
+  case TS_INT128:
+    t = ds->sign == TSIGN_UNSIGNED ? T_UINT128 : T_INT128;
+    break;
+  case TS_FLOAT16:
+  case TS_FP16:
+    t = T_FLOAT16;
+    break;
+  case TS_BF16:
+    t = T_BF16;
+    break;
+  case TS_TYPE:
+    t = ds->type;
+    break;
+  case TS_ERROR:
+    t = T_INT;
+    break;
+  }
+  if (ds->ts == TS_NONE || ds->ts == TS_INT) {
+    bool u = ds->sign == TSIGN_UNSIGNED;
+    switch (ds->width) {
+    case TW_SHORT:
+      t = u ? T_USHORT : T_SHORT;
+      break;
+    case TW_LONG:
+      t = u ? T_ULONG : T_LONG;
+      break;
+    case TW_LONGLONG:
+      t = u ? T_ULLONG : T_LLONG;
+      break;
+    default:
+      if (!(ds->ts == TS_NONE && ds->complex && ds->sign == TSIGN_NONE)) {
+        t = u ? T_UINT : T_INT;
+      }
+      break;
+    }
+  } else if (ds->ts != TS_TYPE && ds->ts != TS_ERROR) {
+    // Widths and signs go only with char, int and double
+    if (ds->width != TW_NONE &&
+        !(ds->ts == TS_DOUBLE && ds->width == TW_LONG)) {
+      const char *w = ds->width == TW_SHORT ? "short"
+                      : ds->width == TW_LONG ? "long"
+                                             : "long long";
+      ps_error(p, loc, "'%s %s' is invalid", w, ps_ts_name(ds));
+    }
+    if (ds->sign != TSIGN_NONE && ds->ts != TS_CHAR && ds->ts != TS_INT128) {
+      ps_error(p, loc, "'%s' cannot be signed or unsigned", ps_ts_name(ds));
+    }
+  } else if (ds->ts == TS_TYPE &&
+             (ds->width != TW_NONE || ds->sign != TSIGN_NONE)) {
+    ps_error(p, loc, "cannot combine with previous declaration specifier");
+  }
+  if (ds->complex) {
+    if (type_is_arith(&p->tt, t) && type_kind(&p->tt, t) != TY_COMPLEX) {
+      t = type_complex(&p->tt, TY_UNQUAL(t));
+    }
+  }
+  t |= ds->quals;
+  t = ps_apply_type_attrs(p, t, &ds->attrs, loc);
+  ds->type = t;
+}
+
+static TypeId ps_typeof(Parser *p, bool unqual) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  if (!ps_expect(p, TOK_LPAREN)) {
+    return T_INT;
+  }
+  TypeId t;
+  if (ps_starts_type_name(p)) {
+    t = ps_type_name(p);
+  } else {
+    Operand op;
+    ps_expr(p, &op);
+    t = op.type;
+    if (op.flags & OF_BITFIELD) {
+      ps_error(p, loc, "invalid application of 'typeof' to bit-field");
+    }
+  }
+  ps_expect(p, TOK_RPAREN);
+  if (unqual) {
+    t = TY_UNQUAL(t);
+  }
+  return t;
+}
+
+// _Alignas(type) or _Alignas(expression): the alignment in bytes
+static u32 ps_alignas(Parser *p) {
+  ps_advance(p);
+  if (!ps_expect(p, TOK_LPAREN)) {
+    return 0;
+  }
+  u32 align = 0;
+  if (ps_starts_type_name(p)) {
+    TypeId t = ps_type_name(p);
+    align = type_align(&p->tt, t);
+  } else {
+    Operand op;
+    u32 loc = p->tok.loc;
+    ps_cond_expr(p, &op);
+    i64 v;
+    if (op.kind == OK_ERROR) {
+    } else if (!ps_fold_int(p, &op, &v)) {
+      ps_error(p, loc, "expression is not an integer constant expression");
+    } else if (v != 0 && (v < 0 || (v & (v - 1)) != 0)) {
+      ps_error(p, loc, "requested alignment is not a power of 2");
+    } else {
+      align = (u32)v;
+    }
+  }
+  ps_expect(p, TOK_RPAREN);
+  return align;
+}
+
+// Whether the token can follow a declarator's name, so an unknown identifier
+// before it is the name, with the type missing
+static bool ps_valid_after_name(const PPToken *t) {
+  switch (t->kind) {
+  case TOK_LBRACKET:
+  case TOK_LPAREN:
+  case TOK_RPAREN:
+  case TOK_SEMI:
+  case TOK_COMMA:
+  case TOK_ASSIGN:
+  case TOK_LBRACE:
+  case TOK_COLON:
+    return true;
+  case PS_TOK_KW:
+    return t->aux == ID_ASM;
+  default:
+    return false;
+  }
+}
+
+// --------------------------------------
+// Typo correction
+//
+// Where Clang finds no declaration for a name, it looks for a visible one,
+// or a keyword, within a small edit distance, says "did you mean", and
+// carries on as if the name had been spelled that way. What is tried
+// depends on where the name is, so the callers pass flags.
+
+enum {
+  TY_TYPES = 1 << 0,      // typedef names
+  TY_VALUES = 1 << 1,     // variables, functions, enumerators
+  TY_VARS_ONLY = 1 << 2,  // of the values, variables and parameters alone
+  TY_OBJECTS = 1 << 3,    // of the values, no functions
+  TY_KW_TYPES = 1 << 4,   // type specifiers and storage classes
+  TY_KW_EXPR = 1 << 5,    // sizeof, _Alignof
+  TY_KW_REST = 1 << 6,    // statements in a function, typedef outside one
+};
+
+#define PS_TYPO_LIMIT 50
+
+// The Levenshtein distance of a and b, or a number over bound once it is
+// sure to be
+static u32 ps_edit_distance(const u8 *a, u32 n, const u8 *b, u32 m, u32 bound) {
+  u32 row[257];
+  if (m > 256) {
+    return bound + 1;
+  }
+  for (u32 j = 0; j <= m; j++) {
+    row[j] = j;
+  }
+  for (u32 i = 1; i <= n; i++) {
+    u32 diag = row[0];
+    row[0] = i;
+    u32 best = row[0];
+    for (u32 j = 1; j <= m; j++) {
+      u32 up = row[j];
+      u32 v = diag + (a[i - 1] != b[j - 1]);
+      if (row[j - 1] + 1 < v) {
+        v = row[j - 1] + 1;
+      }
+      if (up + 1 < v) {
+        v = up + 1;
+      }
+      row[j] = v;
+      diag = up;
+      if (v < best) {
+        best = v;
+      }
+    }
+    if (best > bound) {
+      return bound + 1;
+    }
+  }
+  return row[m];
+}
+
+typedef struct {
+  const u8 *name;
+  u32 len;
+  u32 bound;
+  u32 best;  // edit distance of the best so far
+  u32 ties;  // how many share it
+  u32 decl;  // the best: a declaration
+  u32 kw;    // or a keyword
+} Typo;
+
+static void ps_typo_try(Typo *t, const u8 *c, u32 m, u32 decl, u32 kw) {
+  u32 diff = m > t->len ? m - t->len : t->len - m;
+  if (diff != 0 && t->len / diff < 3) {
+    return;
+  }
+  u32 ed = ps_edit_distance(t->name, t->len, c, m, t->bound);
+  if (ed > t->bound || ed == 0) {
+    return;
+  }
+  if (ed < t->best) {
+    t->best = ed;
+    t->ties = 1;
+    t->decl = decl;
+    t->kw = kw;
+  } else if (ed == t->best) {
+    t->ties++;
+  }
+}
+
+static void ps_typo_kw(Parser *p, Typo *t, u32 id) {
+  if (p->kw.of[id] != KW_NONE) {
+    const u8 *c = ident_name(p->idents, id);
+    ps_typo_try(t, c, StrLen(c), 0, id);
+  }
+}
+
+// Looks for what name may be a typo of. Returns false if nothing is close
+// enough, or two things are equally close; otherwise *decl is the
+// declaration meant, or 0 and *kw the keyword.
+static bool ps_typo(Parser *p, u32 name, u32 loc, u32 flags, u32 *decl, u32 *kw) {
+  if (p->typos >= PS_TYPO_LIMIT || p->typo_failed == loc) {
+    return false;
+  }
+  p->typos++;
+  Typo t = {.name = ident_name(p->idents, name)};
+  t.len = StrLen(t.name);
+  t.bound = (t.len + 2) / 3;
+  t.best = UINT32_MAX;
+  u32 n = (u32)(p->decls.len / sizeof(Decl));
+  for (u32 d = 1; d < n; d++) {
+    const Decl *x = ps_decl(p, d);
+    if (x->name == 0 || ps_lookup(p, x->name) != d) {
+      continue; // shadowed or out of scope
+    }
+    bool ok;
+    switch (x->kind) {
+    case DK_TYPEDEF:
+      ok = (flags & TY_TYPES) && !(x->flags & DF_INVALID);
+      break;
+    case DK_VAR:
+    case DK_PARAM:
+      ok = (flags & TY_VALUES) != 0;
+      break;
+    case DK_ENUM_CONST:
+      ok = (flags & TY_VALUES) && !(flags & TY_VARS_ONLY);
+      break;
+    case DK_FUNC:
+      ok = (flags & TY_VALUES) && !(flags & (TY_VARS_ONLY | TY_OBJECTS));
+      break;
+    default:
+      ok = false;
+    }
+    if (ok) {
+      const u8 *c = ident_name(p->idents, x->name);
+      ps_typo_try(&t, c, StrLen(c), d, 0);
+    }
+  }
+  if (flags & TY_KW_TYPES) {
+    static const u16 kws[] = {ID_CHAR,   ID_CONST,    ID_DOUBLE,   ID_ENUM,     ID_FLOAT,
+                              ID_INT,    ID_LONG,     ID_SHORT,    ID_SIGNED,   ID_STRUCT,
+                              ID_UNION,  ID_UNSIGNED, ID_VOID,     ID_VOLATILE, ID__COMPLEX,
+                              ID__IMAGINARY, ID_EXTERN, ID_INLINE, ID_STATIC,   ID_TYPEDEF,
+                              ID_RESTRICT, ID_TYPEOF};
+    for (u32 i = 0; i < LEX_COUNT(kws); i++) {
+      ps_typo_kw(p, &t, kws[i]);
+    }
+    ps_typo_kw(p, &t, p->kw.of[ID_BOOL] != KW_NONE ? ID_BOOL : ID__BOOL);
+  }
+  if (flags & TY_KW_EXPR) {
+    ps_typo_kw(p, &t, ID_SIZEOF);
+    ps_typo_kw(p, &t, ID__ALIGNOF);
+  }
+  if (flags & TY_KW_REST) {
+    if (p->fn_decl != 0) {
+      static const u16 kws[] = {ID_DO, ID_ELSE, ID_FOR, ID_GOTO, ID_IF, ID_RETURN, ID_SWITCH, ID_WHILE};
+      for (u32 i = 0; i < LEX_COUNT(kws); i++) {
+        ps_typo_kw(p, &t, kws[i]);
+      }
+      if (p->breaks > 0) {
+        ps_typo_kw(p, &t, ID_BREAK);
+      }
+      if (p->loops > 0) {
+        ps_typo_kw(p, &t, ID_CONTINUE);
+      }
+      if (p->switches.len > 0) {
+        ps_typo_kw(p, &t, ID_CASE);
+        ps_typo_kw(p, &t, ID_DEFAULT);
+      }
+    } else {
+      ps_typo_kw(p, &t, ID_TYPEDEF);
+    }
+  }
+  if (t.best == UINT32_MAX || t.len / t.best < 3 || t.ties > 1) {
+    p->typo_failed = loc;
+    return false;
+  }
+  *decl = t.decl;
+  *kw = t.kw;
+  return true;
+}
+
+// Makes the current token the keyword a typo was taken for
+static void ps_become_kw(Parser *p, u32 kw) {
+  p->tok.kind = PS_TOK_KW;
+  p->tok.aux = p->kw.of[kw];
+  p->tok.payload = kw;
+}
+
+// The name a typo correction found, for the message
+static const u8 *ps_typo_name(Parser *p, u32 decl, u32 kw) {
+  return ident_name(p->idents, decl != 0 ? ps_decl(p, decl)->name : kw);
+}
+
+static bool ps_tag_name_kind(Parser *p, u32 name, u8 *kind) {
+  u32 b = p->tags[name];
+  if (b == 0) {
+    return false;
+  }
+  *kind = type_kind(&p->tt, ps_tagb(p, b)->type);
+  return true;
+}
+
+// Parses declaration specifiers into ds. Returns false if there were none.
+static bool ps_decl_specs(Parser *p, DeclSpec *ds, u32 ctx) {
+  memset(ds, 0, sizeof(*ds));
+  ds->loc = p->tok.loc;
+  for (;;) {
+    u32 loc = p->tok.loc;
+    if (ps_is(p, TOK_IDENT)) {
+      if (ps_has_type_spec(ds)) {
+        break;
+      }
+      u32 name = p->tok.payload;
+      u32 d = ps_lookup(p, name);
+      if (d != 0 && ps_decl(p, d)->kind == DK_TYPEDEF) {
+        // A typedef name, unless it is being redeclared as a parameter
+        // name after the type: handled by ps_has_type_spec above
+        ds->ts = (ps_decl(p, d)->flags & DF_INVALID) ? TS_ERROR : TS_TYPE;
+        ds->type = ps_decl(p, d)->type;
+        ds->ts_loc = loc;
+        ds->any = true;
+        ps_advance(p);
+        continue;
+      }
+      if (ctx == DS_TYPE && !ds->any) {
+        break;
+      }
+      if (ctx == DS_TYPE) {
+        // A type name with qualifiers and no type: Clang takes the
+        // identifier for a type it does not know
+        u32 td, tk;
+        if (ps_typo(p, name, loc, TY_TYPES | TY_KW_TYPES, &td, &tk)) {
+          ps_error(p, loc, "unknown type name '%.*s'; did you mean '%s'?", PS_NAME(p, name),
+                   (const char *)ps_typo_name(p, td, tk));
+          if (td != 0) {
+            ds->ts = TS_TYPE;
+            ds->type = ps_decl(p, td)->type;
+            ds->ts_loc = loc;
+            ps_advance(p);
+          } else {
+            ps_become_kw(p, tk);
+          }
+          continue;
+        }
+        ps_error(p, loc, "unknown type name '%.*s'", PS_NAME(p, name));
+        ds->ts = TS_ERROR;
+        ds->ts_loc = loc;
+        ps_advance(p);
+        continue;
+      }
+      // Not a type: either the declarator's name with the type missing, or
+      // a type name that is not declared
+      const PPToken *next = ps_peek(p, 1);
+      if (ps_valid_after_name(next) &&
+          !(ctx == DS_PARAM && next->kind == TOK_LPAREN && 0)) {
+        break;
+      }
+      u8 tk;
+      if (ps_tag_name_kind(p, name, &tk)) {
+        const char *kw = tk == TY_STRUCT ? "struct" : tk == TY_UNION ? "union" : "enum";
+        ps_error(p, loc, "must use '%s' tag to refer to type '%.*s'", kw,
+                 PS_NAME(p, name));
+        ds->ts = TS_TYPE;
+        ds->type = ps_tagb(p, p->tags[name])->type;
+        ds->ts_loc = loc;
+        ds->any = true;
+        ps_advance(p);
+        continue;
+      }
+      if (next->kind == TOK_LPAREN) {
+        break; // x(...): the declarator, a function with its type missing
+      }
+      u32 td, tkw;
+      if (ps_typo(p, name, loc, TY_TYPES | TY_KW_TYPES, &td, &tkw)) {
+        ps_error(p, loc, "unknown type name '%.*s'; did you mean '%s'?", PS_NAME(p, name),
+                 (const char *)ps_typo_name(p, td, tkw));
+        if (td != 0) {
+          ds->ts = TS_TYPE;
+          ds->type = ps_decl(p, td)->type;
+          ds->ts_loc = loc;
+          ds->any = true;
+          ps_advance(p);
+        } else {
+          ps_become_kw(p, tkw); // read again, as the keyword
+        }
+        continue;
+      }
+      ps_error(p, loc, "unknown type name '%.*s'", PS_NAME(p, name));
+      ds->ts = TS_ERROR;
+      ds->ts_loc = loc;
+      ds->any = true;
+      ps_advance(p);
+      continue;
+    }
+    if (ps_is(p, TOK_LBRACKET) && ps_peek(p, 1)->kind == TOK_LBRACKET) {
+      ps_attributes(p, &ds->attrs);
+      ds->any = true;
+      continue;
+    }
+    if (!ps_is(p, PS_TOK_KW)) {
+      break;
+    }
+    u32 kw = p->tok.aux;
+    switch (kw) {
+    case ID_TYPEDEF:
+    case ID_EXTERN:
+    case ID_STATIC:
+    case ID_AUTO:
+    case ID_REGISTER:
+    case ID___PRIVATE_EXTERN__: {
+      if (ctx == DS_TYPE || ctx == DS_MEMBER) {
+        if (ctx == DS_MEMBER) {
+          ps_error(p, loc, "type name does not allow storage class to be specified");
+        } else {
+          ps_error(p, loc, "type name does not allow storage class to be specified");
+        }
+        ps_advance(p);
+        continue;
+      }
+      u8 sc = kw == ID_TYPEDEF    ? SC_TYPEDEF
+              : kw == ID_EXTERN   ? SC_EXTERN
+              : kw == ID_STATIC   ? SC_STATIC
+              : kw == ID_AUTO     ? SC_AUTO
+              : kw == ID_REGISTER ? SC_REGISTER
+                                  : SC_PRIVATE_EXTERN;
+      if (ds->storage != SC_NONE && ds->storage != sc) {
+        ps_error(p, loc, "cannot combine with previous '%s' declaration specifier",
+                 ds->storage == SC_TYPEDEF  ? "typedef"
+                 : ds->storage == SC_EXTERN ? "extern"
+                 : ds->storage == SC_STATIC ? "static"
+                 : ds->storage == SC_AUTO   ? "auto"
+                 : ds->storage == SC_REGISTER ? "register"
+                                              : "__private_extern__");
+      } else {
+        ds->storage = sc;
+      }
+      break;
+    }
+    case ID__THREAD_LOCAL:
+    case ID___THREAD:
+      ds->thread = true;
+      break;
+    case ID_INLINE:
+      ds->is_inline = true;
+      break;
+    case ID__NORETURN:
+      ds->noreturn = true;
+      break;
+    case ID_CONST:
+      ds->quals |= TQ_CONST;
+      break;
+    case ID_VOLATILE:
+      ds->quals |= TQ_VOLATILE;
+      break;
+    case ID_RESTRICT:
+      ds->quals |= TQ_RESTRICT;
+      break;
+    case ID__NONNULL:
+    case ID__NULLABLE:
+    case ID__NULLABLE_RESULT:
+    case ID__NULL_UNSPECIFIED:
+    case ID___EXTENSION__:
+      break;
+    case ID__ATOMIC:
+      if (ps_peek(p, 1)->kind == TOK_LPAREN) {
+        ps_advance(p);
+        ps_advance(p);
+        TypeId t = ps_type_name(p);
+        ps_expect(p, TOK_RPAREN);
+        ps_set_ts(p, ds, TS_TYPE, loc);
+        ds->type = type_atomic(&p->tt, t);
+        ds->any = true;
+        continue;
+      }
+      // _Atomic as a qualifier: applied when the specifiers are done
+      ds->attrs.flags |= AT_ANY;
+      break;
+    case ID_VOID:
+      ps_set_ts(p, ds, TS_VOID, loc);
+      break;
+    case ID_CHAR:
+      ps_set_ts(p, ds, TS_CHAR, loc);
+      break;
+    case ID_INT:
+      ps_set_ts(p, ds, TS_INT, loc);
+      break;
+    case ID_FLOAT:
+      ps_set_ts(p, ds, TS_FLOAT, loc);
+      break;
+    case ID_DOUBLE:
+      ps_set_ts(p, ds, TS_DOUBLE, loc);
+      break;
+    case ID__BOOL:
+      ps_set_ts(p, ds, TS_BOOL, loc);
+      break;
+    case ID___INT128:
+      ps_set_ts(p, ds, TS_INT128, loc);
+      break;
+    case ID__FLOAT16:
+      ps_set_ts(p, ds, TS_FLOAT16, loc);
+      break;
+    case ID___FP16:
+      ps_set_ts(p, ds, TS_FP16, loc);
+      break;
+    case ID___BF16:
+      ps_set_ts(p, ds, TS_BF16, loc);
+      break;
+    case ID_SHORT:
+      if (ds->width != TW_NONE) {
+        ps_error(p, loc, "cannot combine with previous '%s' declaration specifier",
+                 ds->width == TW_SHORT ? "short" : ds->width == TW_LONG ? "long" : "long long");
+      } else {
+        ds->width = TW_SHORT;
+      }
+      break;
+    case ID_LONG:
+      if (ds->width == TW_NONE) {
+        ds->width = TW_LONG;
+      } else if (ds->width == TW_LONG) {
+        ds->width = TW_LONGLONG;
+      } else {
+        ps_error(p, loc, "cannot combine with previous '%s' declaration specifier",
+                 ds->width == TW_SHORT ? "short" : "long long");
+      }
+      break;
+    case ID_SIGNED:
+    case ID_UNSIGNED: {
+      u8 s = kw == ID_SIGNED ? TSIGN_SIGNED : TSIGN_UNSIGNED;
+      if (ds->sign != TSIGN_NONE && ds->sign != s) {
+        ps_error(p, loc, "cannot combine with previous '%s' declaration specifier",
+                 ds->sign == TSIGN_SIGNED ? "signed" : "unsigned");
+      } else {
+        ds->sign = s;
+      }
+      break;
+    }
+    case ID__COMPLEX:
+      ds->complex = true;
+      break;
+    case ID__IMAGINARY:
+      ps_error(p, loc, "imaginary types are not supported");
+      break;
+    case ID_STRUCT:
+    case ID_UNION:
+      if (ps_has_type_spec(ds) && ds->ts != TS_ERROR) {
+        ps_set_ts(p, ds, TS_TYPE, loc); // reports it
+      }
+      ps_record_spec(p, ds, kw == ID_STRUCT ? TY_STRUCT : TY_UNION, ctx);
+      ds->any = true;
+      continue;
+    case ID_ENUM:
+      if (ps_has_type_spec(ds) && ds->ts != TS_ERROR) {
+        ps_set_ts(p, ds, TS_TYPE, loc);
+      }
+      ps_enum_spec(p, ds, ctx);
+      ds->any = true;
+      continue;
+    case ID_TYPEOF:
+    case ID_TYPEOF_UNQUAL: {
+      TypeId t = ps_typeof(p, kw == ID_TYPEOF_UNQUAL);
+      ps_set_ts(p, ds, TS_TYPE, loc);
+      ds->type = t;
+      ds->any = true;
+      continue;
+    }
+    case ID___AUTO_TYPE:
+      ps_set_ts(p, ds, TS_TYPE, loc);
+      ds->type = T_INT;
+      ds->auto_type = true;
+      break;
+    case ID__ALIGNAS: {
+      u32 a = ps_alignas(p);
+      if (a > ds->align) {
+        ds->align = a;
+      }
+      ds->attrs.flags |= AT_ALIGNED;
+      ds->any = true;
+      continue;
+    }
+    case ID___ATTRIBUTE__:
+      ps_attributes(p, &ds->attrs);
+      ds->any = true;
+      continue;
+    default:
+      goto done;
+    }
+    ds->any = true;
+    ps_advance(p);
+  }
+done:
+  if (!ds->any) {
+    return false;
+  }
+  ps_specs_finish(p, ds);
+  return true;
+}
+
+// --------------------------------------
+// Attributes
+
+// An attribute's name without surrounding __, as in __packed__
+static void ps_attr_name(const Parser *p, u32 id, char *out, u32 cap) {
+  const u8 *s = ident_name(p->idents, id);
+  u32 n = StrLen(s);
+  if (n > 4 && s[0] == '_' && s[1] == '_' && s[n - 1] == '_' && s[n - 2] == '_') {
+    s += 2;
+    n -= 4;
+  }
+  if (n >= cap) {
+    n = cap - 1;
+  }
+  memcpy(out, s, n);
+  out[n] = 0;
+}
+
+static u32 ps_attr_int(Parser *p, bool *ok) {
+  Operand op;
+  u32 loc = p->tok.loc;
+  ps_assign(p, &op);
+  i64 v;
+  *ok = false;
+  if (op.kind == OK_ERROR) {
+    return 0;
+  }
+  if (!ps_fold_int(p, &op, &v)) {
+    ps_error(p, loc, "expression is not an integer constant expression");
+    return 0;
+  }
+  *ok = true;
+  return (u32)v;
+}
+
+static u8 ps_mode_of(const char *m) {
+  static const struct {
+    const char *name;
+    u8 mode;
+  } modes[] = {{"QI", MODE_QI},     {"HI", MODE_HI}, {"SI", MODE_SI},
+               {"DI", MODE_DI},     {"TI", MODE_TI}, {"SF", MODE_SF},
+               {"DF", MODE_DF},     {"word", MODE_WORD},
+               {"pointer", MODE_POINTER}, {"byte", MODE_QI}};
+  for (u32 k = 0; k < sizeof(modes) / sizeof(modes[0]); k++) {
+    if (strcmp(m, modes[k].name) == 0) {
+      return modes[k].mode;
+    }
+  }
+  return MODE_NONE;
+}
+
+// One attribute, its name at the current token
+static void ps_attribute(Parser *p, Attrs *a) {
+  char name[64];
+  ps_attr_name(p, p->tok.payload, name, sizeof(name));
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  // [[gnu::packed]] and the like
+  if (ps_is(p, TOK_SCOPE) || (ps_is(p, TOK_COLON) && ps_peek(p, 1)->kind == TOK_COLON)) {
+    if (ps_is(p, TOK_SCOPE)) {
+      ps_advance(p);
+    } else {
+      ps_advance(p);
+      ps_advance(p);
+    }
+    if (ps_is(p, TOK_IDENT) || ps_is(p, PS_TOK_KW)) {
+      ps_attr_name(p, p->tok.payload, name, sizeof(name));
+      ps_advance(p);
+    }
+  }
+  a->flags |= AT_ANY;
+  bool args = ps_is(p, TOK_LPAREN);
+  if (strcmp(name, "packed") == 0) {
+    a->flags |= AT_PACKED;
+  } else if (strcmp(name, "transparent_union") == 0) {
+    a->flags |= AT_TRANSPARENT_UNION;
+  } else if (strcmp(name, "noreturn") == 0) {
+    a->flags |= AT_NORETURN;
+  } else if (strcmp(name, "overloadable") == 0) {
+    a->flags |= AT_OVERLOADABLE;
+  } else if (strcmp(name, "weak") == 0) {
+    a->flags |= AT_WEAK;
+  } else if (strcmp(name, "may_alias") == 0) {
+    a->flags |= AT_MAY_ALIAS;
+  } else if (strcmp(name, "unavailable") == 0) {
+    a->flags |= AT_UNAVAILABLE;
+  } else if (strcmp(name, "aligned") == 0 || strcmp(name, "align") == 0) {
+    a->flags |= AT_ALIGNED;
+    if (!args) {
+      if (p->target->max_align > a->aligned) {
+        a->aligned = p->target->max_align;
+      }
+      return;
+    }
+    ps_advance(p);
+    bool ok;
+    u32 loc2 = p->tok.loc;
+    u32 v = ps_attr_int(p, &ok);
+    if (ok) {
+      if (v == 0 || (v & (v - 1)) != 0) {
+        ps_error(p, loc2, "requested alignment is not a power of 2");
+      } else if (v > a->aligned) {
+        a->aligned = v;
+      }
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  } else if (strcmp(name, "vector_size") == 0 && args) {
+    ps_advance(p);
+    bool ok;
+    u32 v = ps_attr_int(p, &ok);
+    if (ok) {
+      a->vector_size = v;
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  } else if ((strcmp(name, "ext_vector_type") == 0 || strcmp(name, "neon_vector_type") == 0 ||
+              strcmp(name, "neon_polyvector_type") == 0) &&
+             args) {
+    // NEON's vector types are vectors of that many elements, as
+    // ext_vector_type's
+    ps_advance(p);
+    bool ok;
+    u32 v = ps_attr_int(p, &ok);
+    if (ok) {
+      a->ext_vector = v;
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  } else if (strcmp(name, "mode") == 0 && args) {
+    ps_advance(p);
+    if (ps_is(p, TOK_IDENT) || ps_is(p, PS_TOK_KW)) {
+      char m[32];
+      ps_attr_name(p, p->tok.payload, m, sizeof(m));
+      a->mode = ps_mode_of(m);
+      if (a->mode == MODE_NONE) {
+        ps_error(p, p->tok.loc, "unknown machine mode '%s'", m);
+      }
+      ps_advance(p);
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  } else if (strcmp(name, "cleanup") == 0 && args) {
+    ps_advance(p);
+    if (ps_is(p, TOK_IDENT)) {
+      a->cleanup = p->tok.payload;
+      if (ps_lookup(p, p->tok.payload) == 0) {
+        ps_error(p, p->tok.loc, "use of undeclared identifier '%.*s'",
+                 PS_NAME(p, p->tok.payload));
+      }
+      ps_advance(p);
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  } else if (strcmp(name, "availability") == 0 && args) {
+    // availability(macos, unavailable) makes uses errors
+    ps_advance(p);
+    bool macos = false;
+    if (ps_is(p, TOK_IDENT)) {
+      char plat[32];
+      ps_attr_name(p, p->tok.payload, plat, sizeof(plat));
+      macos = strcmp(plat, "macos") == 0 || strcmp(plat, "macosx") == 0;
+    }
+    u32 depth = 0;
+    while (!ps_is(p, PP_TOK_EOF) && !(depth == 0 && ps_is(p, TOK_RPAREN))) {
+      if (ps_is(p, TOK_LPAREN)) {
+        depth++;
+      } else if (ps_is(p, TOK_RPAREN)) {
+        depth--;
+      } else if (macos && ps_is(p, TOK_IDENT)) {
+        char w[32];
+        ps_attr_name(p, p->tok.payload, w, sizeof(w));
+        if (strcmp(w, "unavailable") == 0) {
+          a->flags |= AT_UNAVAILABLE;
+        }
+      }
+      ps_advance(p);
+    }
+    ps_expect(p, TOK_RPAREN);
+    return;
+  }
+  (void)loc;
+  if (args) {
+    ps_advance(p);
+    ps_skip_until(p, SKIP_RPAREN, true);
+  }
+}
+
+// Any number of __attribute__((...)) and [[...]]
+static void ps_attributes(Parser *p, Attrs *a) {
+  for (;;) {
+    if (ps_is_kw(p, ID___ATTRIBUTE__)) {
+      ps_advance(p);
+      if (!ps_expect(p, TOK_LPAREN) || !ps_expect(p, TOK_LPAREN)) {
+        ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, true);
+        continue;
+      }
+      while (!ps_is(p, TOK_RPAREN) && !ps_is(p, PP_TOK_EOF)) {
+        if (ps_is(p, TOK_IDENT) || ps_is(p, PS_TOK_KW)) {
+          ps_attribute(p, a);
+        } else if (!ps_is(p, TOK_COMMA)) {
+          ps_expected(p, "identifier");
+          ps_skip_until(p, SKIP_RPAREN, false);
+          break;
+        }
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+      }
+      ps_expect(p, TOK_RPAREN);
+      ps_expect(p, TOK_RPAREN);
+      continue;
+    }
+    if (ps_is(p, TOK_LBRACKET) && ps_peek(p, 1)->kind == TOK_LBRACKET) {
+      ps_advance(p);
+      ps_advance(p);
+      while (!ps_is(p, TOK_RBRACKET) && !ps_is(p, PP_TOK_EOF)) {
+        if (ps_is(p, TOK_IDENT) || ps_is(p, PS_TOK_KW)) {
+          ps_attribute(p, a);
+        }
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+      }
+      ps_expect(p, TOK_RBRACKET);
+      ps_expect(p, TOK_RBRACKET);
+      continue;
+    }
+    return;
+  }
+}
+
+// GNU asm labels: __asm__("name"), after a declarator
+static void ps_asm_label(Parser *p) {
+  if (!ps_is_kw(p, ID_ASM)) {
+    return;
+  }
+  ps_advance(p);
+  ps_expect(p, TOK_LPAREN);
+  if (!ps_is(p, TOK_STRING)) {
+    ps_expected(p, "string literal");
+  }
+  while (ps_is(p, TOK_STRING)) {
+    ps_advance(p);
+  }
+  ps_expect(p, TOK_RPAREN);
+}
+
+// --------------------------------------
+// Declarators
+
+typedef enum { DV_PTR, DV_ARRAY, DV_FUNC } DerivKind;
+
+enum {
+  DVF_PROTO = 1 << 0,
+  DVF_VARIADIC = 1 << 1,
+  DVF_KNR = 1 << 2,    // an identifier list
+  DVF_VLA = 1 << 3,
+  DVF_STATIC = 1 << 4, // [static n], allowed only in parameters
+  DVF_STAR = 1 << 5,
+  DVF_INVALID = 1 << 6, // a parameter's type had an error
+  DVF_NEGATIVE = 1 << 7, // an array size that is negative
+};
+
+typedef struct {
+  u8 kind;
+  u8 quals;
+  u8 flags;
+  u8 spare;
+  u32 loc;
+  u64 len;    // an array's length, or UINT64_MAX
+  u32 pstart; // a function's parameters: pairs of type and declaration
+  u32 pcount; // in params
+} PsDeriv;
+
+typedef enum {
+  D_NAMED,    // a name is required
+  D_ABSTRACT, // no name
+  D_EITHER,   // a parameter: either
+} DeclaratorMode;
+
+typedef struct {
+  u32 name; // 0 if none
+  u32 loc;  // the name's, or where it would be
+  TypeId type;
+  Attrs attrs;
+  bool is_fn;   // the outermost derivation is a function: may be defined
+  u32 pstart, pcount; // that function's parameters
+  bool knr;
+  bool proto;
+  bool invalid;
+  bool implicit_deferred; // implicit int, reported if it is not a definition
+  u32 knr_loc;            // the identifier list's first name
+} Declarator;
+
+static PsDeriv *ps_deriv(const Parser *p, u32 i) {
+  return &((PsDeriv *)(void *)p->derivs.data)[i];
+}
+
+static u32 ps_deriv_count(const Parser *p) {
+  return (u32)(p->derivs.len / sizeof(PsDeriv));
+}
+
+static const u32 *ps_param_pairs(const Parser *p) {
+  return (const u32 *)(void *)p->params.data;
+}
+
+// Whether the current token can start declaration specifiers
+static bool ps_starts_specs(Parser *p) {
+  if (ps_is(p, TOK_IDENT)) {
+    return ps_is_typedef_name(p, p->tok.payload);
+  }
+  if (ps_is(p, TOK_LBRACKET)) {
+    return ps_peek(p, 1)->kind == TOK_LBRACKET;
+  }
+  if (!ps_is(p, PS_TOK_KW)) {
+    return false;
+  }
+  switch (p->tok.aux) {
+  case ID_TYPEDEF:
+  case ID_EXTERN:
+  case ID_STATIC:
+  case ID_AUTO:
+  case ID_REGISTER:
+  case ID___PRIVATE_EXTERN__:
+  case ID__THREAD_LOCAL:
+  case ID___THREAD:
+  case ID_INLINE:
+  case ID__NORETURN:
+  case ID_CONST:
+  case ID_VOLATILE:
+  case ID_RESTRICT:
+  case ID__ATOMIC:
+  case ID_VOID:
+  case ID_CHAR:
+  case ID_SHORT:
+  case ID_INT:
+  case ID_LONG:
+  case ID_FLOAT:
+  case ID_DOUBLE:
+  case ID_SIGNED:
+  case ID_UNSIGNED:
+  case ID__BOOL:
+  case ID__COMPLEX:
+  case ID__IMAGINARY:
+  case ID___INT128:
+  case ID__FLOAT16:
+  case ID___FP16:
+  case ID___BF16:
+  case ID_STRUCT:
+  case ID_UNION:
+  case ID_ENUM:
+  case ID_TYPEOF:
+  case ID_TYPEOF_UNQUAL:
+  case ID___AUTO_TYPE:
+  case ID__ALIGNAS:
+  case ID___ATTRIBUTE__:
+  case ID__NONNULL:
+  case ID__NULLABLE:
+  case ID__NULLABLE_RESULT:
+  case ID__NULL_UNSPECIFIED:
+  case ID___EXTENSION__:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static void ps_declarator_rec(Parser *p, Declarator *d, u32 mode);
+static void ps_declarator(Parser *p, Declarator *d, u32 mode, TypeId base);
+
+// Type qualifiers and attributes after a *
+static u8 ps_ptr_quals(Parser *p, Attrs *a) {
+  u8 q = 0;
+  for (;;) {
+    if (ps_is_kw(p, ID_CONST)) {
+      q |= TQ_CONST;
+    } else if (ps_is_kw(p, ID_VOLATILE)) {
+      q |= TQ_VOLATILE;
+    } else if (ps_is_kw(p, ID_RESTRICT)) {
+      q |= TQ_RESTRICT;
+    } else if (ps_is_kw(p, ID__NONNULL) || ps_is_kw(p, ID__NULLABLE) ||
+               ps_is_kw(p, ID__NULLABLE_RESULT) ||
+               ps_is_kw(p, ID__NULL_UNSPECIFIED) || ps_is_kw(p, ID__ATOMIC)) {
+    } else if (ps_is_kw(p, ID___ATTRIBUTE__) ||
+               (ps_is(p, TOK_LBRACKET) && ps_peek(p, 1)->kind == TOK_LBRACKET)) {
+      ps_attributes(p, a);
+      continue;
+    } else {
+      return q;
+    }
+    ps_advance(p);
+  }
+}
+
+// Parses a parameter list after its (, up to and including its )
+static void ps_param_list(Parser *p, PsDeriv *dv) {
+  dv->kind = DV_FUNC;
+  dv->flags = 0;
+  ps_scope_push(p, 0);
+  u32 local_cap = 256;
+  u32 pairs[512];
+  u32 n = 0;
+  if (ps_is(p, TOK_RPAREN)) {
+    ps_advance(p);
+    ps_scope_pop(p);
+    dv->pstart = (u32)(p->params.len / 4);
+    dv->pcount = 0;
+    return;
+  }
+  // An identifier list, as in an old-style definition
+  if (ps_is(p, TOK_IDENT) && !ps_is_typedef_name(p, p->tok.payload) &&
+      (ps_peek(p, 1)->kind == TOK_COMMA || ps_peek(p, 1)->kind == TOK_RPAREN)) {
+    dv->flags |= DVF_KNR;
+    for (;;) {
+      if (!ps_is(p, TOK_IDENT)) {
+        // Clang skips to the ')' and forgets the list
+        ps_expected(p, "identifier");
+        ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+        n = 0;
+        break;
+      }
+      Decl pd = {.name = p->tok.payload,
+                 .type = T_INT,
+                 .loc = p->tok.loc,
+                 .kind = DK_PARAM,
+                 .depth = p->depth};
+      u32 di = ps_new_decl(p, pd);
+      if (n < local_cap) {
+        pairs[2 * n] = T_INT;
+        pairs[2 * n + 1] = di;
+        n++;
+      }
+      ps_advance(p);
+      if (!ps_accept(p, TOK_COMMA)) {
+        break;
+      }
+    }
+    ps_expect(p, TOK_RPAREN);
+    ps_scope_pop(p);
+    dv->pstart = (u32)(p->params.len / 4);
+    dv->pcount = n;
+    BufAppend(&p->params, pairs, (u64)n * 8);
+    return;
+  }
+  dv->flags |= DVF_PROTO;
+  for (;;) {
+    if (ps_is(p, TOK_ELLIPSIS)) {
+      if (n == 0) {
+        // (...) alone is C23's; Clang takes it in earlier C as an extension
+      }
+      dv->flags |= DVF_VARIADIC;
+      ps_advance(p);
+      break;
+    }
+    u32 loc = p->tok.loc;
+    DeclSpec ds;
+    if (!ps_decl_specs(p, &ds, DS_PARAM)) {
+      if (!ps_is(p, TOK_IDENT) && !ps_is(p, TOK_STAR) && !ps_is(p, TOK_LPAREN) &&
+          !ps_is(p, TOK_CARET)) {
+        // Clang gives up on the list here
+        ps_expected(p, "parameter declarator");
+        ps_expected(p, "')'");
+        ps_note(p, dv->loc, "to match this '('");
+        ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+        ps_accept(p, TOK_RPAREN);
+        ps_scope_pop(p);
+        dv->pstart = (u32)(p->params.len / 4);
+        dv->pcount = n;
+        BufAppend(&p->params, pairs, (u64)n * 8);
+        return;
+      }
+      // A parameter with no type: implicit int
+      memset(&ds, 0, sizeof(ds));
+      ds.type = T_INT;
+      ds.implicit_int = true;
+    }
+    if (ds.storage != SC_NONE && ds.storage != SC_REGISTER) {
+      ps_error(p, loc, "invalid storage class specifier in function declarator");
+    }
+    Declarator d;
+    p->implicit_pending = ds.implicit_int;
+    p->invalid_pending = ds.ts == TS_ERROR;
+    ps_declarator(p, &d, D_EITHER, ds.type);
+    if (d.knr && d.pcount > 0) {
+      ps_knr_error(p, d.knr_loc);
+    }
+    ps_attributes(p, &d.attrs);
+    TypeId t = d.type;
+    if (ds.ts == TS_ERROR) {
+      dv->flags |= DVF_INVALID;
+    }
+    // void alone means no parameters
+    if (TY_UNQUAL(t) == T_VOID && d.name == 0 && n == 0 &&
+        ps_is(p, TOK_RPAREN)) {
+      if (TY_QUALS(t)) {
+        ps_error(p, loc, "'void' as parameter must not have type qualifiers");
+      }
+      ps_advance(p);
+      ps_scope_pop(p);
+      dv->pstart = (u32)(p->params.len / 4);
+      dv->pcount = 0;
+      return;
+    }
+    if (TY_UNQUAL(t) == T_VOID) {
+      if (d.name != 0) {
+        ps_error(p, d.loc, "argument may not have 'void' type");
+      } else {
+        ps_error(p, loc, "'void' must be the first and only parameter if specified");
+      }
+      t = T_INT;
+    }
+    // Arrays and functions as parameters are pointers
+    u8 k = type_kind(&p->tt, t);
+    if (k == TY_ARRAY) {
+      t = type_pointer(&p->tt, type_base(&p->tt, t));
+    } else if (k == TY_FUNC) {
+      t = type_pointer(&p->tt, t);
+    }
+    Decl pd = {.name = d.name,
+               .type = t,
+               .loc = d.name ? d.loc : loc,
+               .kind = DK_PARAM,
+               .storage = ds.storage,
+               .flags = (ds.ts == TS_ERROR || d.invalid) ? DF_INVALID : 0,
+               .depth = p->depth};
+    u32 di = ps_new_decl(p, pd);
+    if (d.name != 0) {
+      u32 prev = ps_lookup(p, d.name);
+      if (prev != 0 && ps_decl(p, prev)->depth == p->depth) {
+        ps_error(p, d.loc, "redefinition of parameter '%.*s'", PS_NAME(p, d.name));
+      } else {
+        ps_bind(p, 0, d.name, di);
+      }
+    }
+    if (n < local_cap) {
+      pairs[2 * n] = t;
+      pairs[2 * n + 1] = di;
+      n++;
+    }
+    if (!ps_accept(p, TOK_COMMA)) {
+      break;
+    }
+  }
+  if (!ps_is(p, TOK_RPAREN)) {
+    ps_expected(p, "')'");
+    ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI | SKIP_LBRACE, false);
+    ps_accept(p, TOK_RPAREN);
+  } else {
+    ps_advance(p);
+  }
+  ps_scope_pop(p);
+  dv->pstart = (u32)(p->params.len / 4);
+  dv->pcount = n;
+  BufAppend(&p->params, pairs, (u64)n * 8);
+}
+
+// [ ... ] after its [, up to and including its ]
+static void ps_array_suffix(Parser *p, PsDeriv *dv) {
+  dv->kind = DV_ARRAY;
+  dv->len = UINT64_MAX;
+  dv->flags = 0;
+  for (;;) {
+    if (ps_is_kw(p, ID_STATIC)) {
+      dv->flags |= DVF_STATIC;
+    } else if (ps_is_kw(p, ID_CONST)) {
+      dv->quals |= TQ_CONST;
+    } else if (ps_is_kw(p, ID_VOLATILE)) {
+      dv->quals |= TQ_VOLATILE;
+    } else if (ps_is_kw(p, ID_RESTRICT)) {
+      dv->quals |= TQ_RESTRICT;
+    } else if (ps_is_kw(p, ID__ATOMIC) || ps_is_kw(p, ID__NONNULL) ||
+               ps_is_kw(p, ID__NULLABLE) || ps_is_kw(p, ID__NULL_UNSPECIFIED)) {
+    } else {
+      break;
+    }
+    ps_advance(p);
+  }
+  if (ps_is(p, TOK_RBRACKET)) {
+    ps_advance(p);
+    return;
+  }
+  if (ps_is(p, TOK_STAR) && ps_peek(p, 1)->kind == TOK_RBRACKET) {
+    dv->flags |= DVF_STAR | DVF_VLA;
+    ps_advance(p);
+    ps_advance(p);
+    return;
+  }
+  Operand op;
+  u32 loc = p->tok.loc;
+  ps_assign(p, &op);
+  if (op.kind == OK_ERROR) {
+    dv->flags |= DVF_INVALID; // the declaration is invalid, as in Clang
+  } else {
+    ps_rvalue(p, &op);
+    if (!type_is_integer(&p->tt, op.type) && !(op.flags & OF_ANY)) {
+      char b[200];
+      ps_error(p, loc, "size of array has non-integer type '%s'",
+               ps_type_str(p, op.type, b, sizeof(b)));
+    } else {
+      i64 v;
+      if (ps_fold_int(p, &op, &v)) {
+        bool neg = type_is_signed(&p->tt, op.type) ? v < 0 : false;
+        if (neg) {
+          dv->len = 0;
+          dv->flags |= DVF_NEGATIVE; // marks the error, reported below
+          ps_error(p, loc, "array size is negative");
+        } else {
+          dv->len = (u64)v;
+        }
+      } else {
+        dv->flags |= DVF_VLA;
+      }
+    }
+  }
+  if (!ps_is(p, TOK_RBRACKET)) {
+    ps_expected(p, "']'");
+    ps_skip_until(p, SKIP_RBRACKET | SKIP_SEMI, false);
+    ps_accept(p, TOK_RBRACKET);
+  } else {
+    ps_advance(p);
+  }
+}
+
+// Whether a ( in a declarator starts a parameter list, not a nested
+// declarator
+static bool ps_paren_is_params(Parser *p, u32 mode) {
+  if (mode == D_NAMED) {
+    return false;
+  }
+  const PPToken *n = ps_peek(p, 1);
+  if (n->kind == TOK_RPAREN || n->kind == TOK_ELLIPSIS) {
+    return true;
+  }
+  if (n->kind == TOK_IDENT) {
+    return ps_is_typedef_name(p, n->payload);
+  }
+  if (n->kind == PS_TOK_KW) {
+    switch (n->aux) {
+    case ID___ATTRIBUTE__:
+      return false; // (__attribute__((...)) *p): a nested declarator
+    default:
+      break;
+    }
+    // A keyword that starts specifiers
+    PPToken save = p->tok;
+    p->tok = *n;
+    bool r = ps_starts_specs(p);
+    p->tok = save;
+    return r;
+  }
+  return false;
+}
+
+static void ps_rotate_derivs(Parser *p, u32 start, u32 inner_start,
+                             u32 suffix_start) {
+  // [start, inner_start): pointers, [inner_start, suffix_start): the nested
+  // declarator's, [suffix_start, end): suffixes in source order. The order
+  // to apply them is pointers, suffixes from the last, then the nested.
+  u32 end = ps_deriv_count(p);
+  u32 ni = suffix_start - inner_start, ns = end - suffix_start;
+  if (ni == 0 && ns <= 1) {
+    return;
+  }
+  PsDeriv tmp[128];
+  PsDeriv *buf = ni + ns <= 128 ? tmp : malloc((u64)(ni + ns) * sizeof(PsDeriv));
+  for (u32 k = 0; k < ns; k++) {
+    buf[k] = *ps_deriv(p, end - 1 - k);
+  }
+  for (u32 k = 0; k < ni; k++) {
+    buf[ns + k] = *ps_deriv(p, inner_start + k);
+  }
+  memcpy(ps_deriv(p, inner_start), buf, (u64)(ni + ns) * sizeof(PsDeriv));
+  if (buf != tmp) {
+    free(buf);
+  }
+  (void)start;
+}
+
+static void ps_declarator_rec(Parser *p, Declarator *d, u32 mode) {
+  u32 start = ps_deriv_count(p);
+  while (ps_is(p, TOK_STAR) || ps_is(p, TOK_CARET)) {
+    // ^ is a block pointer, which Apple's Clang enables by default: kept
+    // as a plain pointer
+    PsDeriv dv = {.kind = DV_PTR, .loc = p->tok.loc};
+    ps_advance(p);
+    dv.quals = ps_ptr_quals(p, &d->attrs);
+    BufAppend(&p->derivs, &dv, sizeof(dv));
+  }
+  u32 inner_start = ps_deriv_count(p);
+  ps_attributes(p, &d->attrs);
+  if (ps_is(p, TOK_LPAREN) && !ps_paren_is_params(p, mode)) {
+    u32 lp = p->tok.loc;
+    ps_advance(p);
+    ps_attributes(p, &d->attrs);
+    ps_declarator_rec(p, d, mode);
+    if (!ps_accept(p, TOK_RPAREN)) {
+      ps_expected(p, "')'"); // at the token, as Clang's closing delimiters
+      ps_note(p, lp, "to match this '('");
+      d->invalid = true;
+      // Clang skips to the matching ')'
+      ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+      ps_accept(p, TOK_RPAREN);
+    }
+  } else if (ps_is(p, TOK_IDENT) && mode != D_ABSTRACT) {
+    d->name = p->tok.payload;
+    d->loc = p->tok.loc;
+    ps_advance(p);
+  } else {
+    d->loc = p->tok.loc;
+  }
+  u32 suffix_start = ps_deriv_count(p);
+  for (;;) {
+    if (ps_is(p, TOK_LBRACKET) && ps_peek(p, 1)->kind != TOK_LBRACKET) {
+      PsDeriv dv = {.loc = p->tok.loc};
+      ps_advance(p);
+      ps_array_suffix(p, &dv);
+      BufAppend(&p->derivs, &dv, sizeof(dv));
+    } else if (ps_is(p, TOK_LPAREN)) {
+      PsDeriv dv = {.loc = p->tok.loc};
+      ps_advance(p);
+      ps_param_list(p, &dv);
+      BufAppend(&p->derivs, &dv, sizeof(dv));
+    } else {
+      break;
+    }
+  }
+  ps_rotate_derivs(p, start, inner_start, suffix_start);
+}
+
+// Builds the declarator's type from the derivations since start
+static void ps_apply_derivs(Parser *p, Declarator *d, u32 start, bool quiet) {
+  TypeId t = d->type;
+  u32 errors_before = p->stop ? 0 : 0;
+  (void)errors_before;
+  u32 end = ps_deriv_count(p);
+  d->is_fn = false;
+  for (u32 i = start; i < end; i++) {
+    PsDeriv dv = *ps_deriv(p, i);
+    d->is_fn = false;
+    if (dv.kind == DV_ARRAY && (dv.flags & DVF_INVALID)) {
+      d->invalid = true;
+    }
+    switch (dv.kind) {
+    case DV_PTR:
+      t = type_pointer(&p->tt, t) | dv.quals;
+      break;
+    case DV_ARRAY: {
+      u8 k = type_kind(&p->tt, t);
+      char b[200];
+      if (k == TY_FUNC) {
+        if (d->name) {
+          if (!quiet) ps_error(p, d->loc, "'%.*s' declared as array of functions of type '%s'",
+                   PS_NAME(p, d->name), ps_type_str(p, t, b, sizeof(b)));
+        } else {
+          if (!quiet) ps_error(p, dv.loc, "array of functions is not allowed");
+        }
+        d->invalid = true;
+        t = T_INT;
+      } else if (!type_is_complete(&p->tt, t)) {
+        if (!quiet) ps_error(p, dv.loc, "array has incomplete element type '%s'",
+                 ps_type_str(p, t, b, sizeof(b)));
+        d->invalid = true;
+        t = T_INT;
+      }
+      u8 f = 0;
+      if (dv.flags & DVF_VLA) {
+        f |= TF_VLA;
+      }
+      if (dv.flags & DVF_STAR) {
+        f |= TF_STAR;
+      }
+      t = type_array(&p->tt, t, dv.len, f) | dv.quals;
+      break;
+    }
+    case DV_FUNC: {
+      u8 k = type_kind(&p->tt, t);
+      if (k == TY_ARRAY) {
+        if (!quiet) ps_error(p, dv.loc, "function cannot return array type '%s'", "array");
+        t = T_INT;
+        d->invalid = true;
+      } else if (k == TY_FUNC) {
+        if (!quiet) ps_error(p, dv.loc, "function cannot return function type");
+        t = T_INT;
+        d->invalid = true;
+      }
+      TypeId buf[256];
+      u32 n = dv.pcount < 256 ? dv.pcount : 256;
+      for (u32 k2 = 0; k2 < n; k2++) {
+        buf[k2] = TY_UNQUAL(ps_param_pairs(p)[dv.pstart + 2 * k2]);
+      }
+      t = type_func(&p->tt, t, buf, n, (dv.flags & DVF_PROTO) != 0,
+                    (dv.flags & DVF_VARIADIC) != 0);
+      d->is_fn = true;
+      if (dv.flags & DVF_INVALID) {
+        d->invalid = true;
+      }
+      d->pstart = dv.pstart;
+      d->pcount = dv.pcount;
+      d->knr = (dv.flags & DVF_KNR) != 0;
+      if (d->knr && dv.pcount > 0) {
+        d->knr_loc = ps_decl(p, ps_param_pairs(p)[dv.pstart + 1])->loc;
+        if (i + 1 != end) {
+          // Only the function a definition defines may have one
+          ps_knr_error(p, d->knr_loc);
+        }
+      }
+      d->proto = (dv.flags & DVF_PROTO) != 0;
+      break;
+    }
+    }
+  }
+  d->type = t;
+}
+
+// Parses a declarator for a declaration whose specifiers gave base
+static void ps_implicit_int(Parser *p, u32 loc) {
+  ps_error(p, loc, "type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int");
+}
+
+static bool ps_is_decl_after_declarator(Parser *p);
+
+
+static void ps_declarator(Parser *p, Declarator *d, u32 mode, TypeId base) {
+  memset(d, 0, sizeof(*d));
+  d->type = base;
+  bool implicit = p->implicit_pending;
+  bool quiet = p->invalid_pending;
+  p->implicit_pending = false;
+  p->invalid_pending = false;
+  u32 start = ps_deriv_count(p);
+  ps_declarator_rec(p, d, mode);
+  u32 end = ps_deriv_count(p);
+  if (implicit && mode != D_EITHER && end > start && ps_deriv(p, end - 1)->kind == DV_FUNC &&
+      !ps_is_decl_after_declarator(p)) {
+    // A function definition, maybe: Clang reports it when the definition
+    // starts, and not at all if it does not
+    d->implicit_deferred = true;
+  } else if (implicit) {
+    // Clang reports it once the declarator is parsed, at its name: after
+    // what its parameters say, before what its type says
+    ps_implicit_int(p, d->name != 0 ? d->loc : p->tok.loc);
+  }
+  ps_apply_derivs(p, d, start, quiet);
+  p->derivs.len = (u64)start * sizeof(PsDeriv);
+}
+
+// A type name, as in a cast or sizeof
+static TypeId ps_type_name(Parser *p) {
+  DeclSpec ds;
+  if (!ps_decl_specs(p, &ds, DS_TYPE)) {
+    ps_expected(p, "type");
+    return T_INT;
+  }
+  Declarator d;
+  ps_declarator(p, &d, D_ABSTRACT, ds.type);
+  ps_attributes(p, &d.attrs);
+  return d.type;
+}
+
+// Whether the current token starts a type name, for ( type ) and sizeof
+static bool ps_starts_type_name(Parser *p) {
+  if (ps_is(p, TOK_IDENT)) {
+    return ps_is_typedef_name(p, p->tok.payload);
+  }
+  if (!ps_is(p, PS_TOK_KW)) {
+    return false;
+  }
+  switch (p->tok.aux) {
+  case ID_TYPEDEF:
+  case ID_EXTERN:
+  case ID_STATIC:
+  case ID_AUTO:
+  case ID_REGISTER:
+  case ID_INLINE:
+  case ID___THREAD:
+  case ID__THREAD_LOCAL:
+  case ID___EXTENSION__:
+    return false;
+  default:
+    return ps_starts_specs(p);
+  }
+}
+
+// --------------------------------------
+// Structs, unions and enums
+
+// Finds or makes the tag named name of the kind given. defining: the tag
+// is being defined, or declared alone, in this scope.
+static TypeId ps_tag(Parser *p, u8 kind, u32 name, u32 loc, bool here) {
+  u32 b = p->tags[name];
+  if (b != 0) {
+    TagBind *tb = ps_tagb(p, b);
+    if (!here || tb->depth == p->depth) {
+      u8 k = type_kind(&p->tt, tb->type);
+      if (k != kind) {
+        ps_error(p, loc, "use of '%.*s' with tag type that does not match previous declaration",
+                 PS_NAME(p, name));
+        ps_note(p, tb->loc, "previous use is here");
+        // Clang goes on with a new tag of the kind asked for
+      } else {
+        return tb->type;
+      }
+    }
+  }
+  TypeId t = type_tagged(&p->tt, kind, name, loc);
+  TagBind nb = {.type = t, .name = name, .loc = loc, .depth = p->depth};
+  u32 index = (u32)(p->tagbs.len / sizeof(TagBind));
+  BufAppend(&p->tagbs, &nb, sizeof(nb));
+  ps_bind(p, 1, name, index);
+  return t;
+}
+
+static void ps_static_assert(Parser *p);
+
+static bool ps_is_char_kind(u8 k) {
+  return k == TY_CHAR || k == TY_SCHAR || k == TY_UCHAR;
+}
+
+// The members of a struct or union, after its {, up to and including its }
+static void ps_record_body(Parser *p, TypeId rec, Attrs *ra) {
+  u32 mark = (u32)(p->drafts.len / sizeof(FieldDraft));
+  bool is_union = type_kind(&p->tt, rec) == TY_UNION;
+  u32 pack = p->pack;
+  u32 named = 0;
+  while (!ps_is(p, TOK_RBRACE) && !ps_is(p, PP_TOK_EOF)) {
+    if (ps_accept(p, TOK_SEMI)) {
+      continue; // an extra ;, which Clang warns about
+    }
+    if (ps_is_kw(p, ID__STATIC_ASSERT)) {
+      ps_static_assert(p);
+      continue;
+    }
+    u32 loc = p->tok.loc;
+    DeclSpec ds;
+    if (!ps_decl_specs(p, &ds, DS_MEMBER)) {
+      ps_error(p, loc, "type name requires a specifier or qualifier");
+      if (!ps_is(p, TOK_IDENT) && !ps_is(p, TOK_STAR) && !ps_is(p, TOK_LPAREN)) {
+        ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+        ps_accept(p, TOK_SEMI);
+        continue;
+      }
+      // Clang goes on with the declarators, which are invalid
+      memset(&ds, 0, sizeof(ds));
+      ds.ts = TS_ERROR;
+      ds.type = T_INT;
+    }
+    if (ps_is(p, TOK_SEMI)) {
+      if (ds.anon_record) {
+        FieldDraft f = {.name = 0, .type = ds.type, .bit_width = -1,
+                        .align = ds.align > ds.attrs.aligned ? ds.align : ds.attrs.aligned,
+                        .packed = (ds.attrs.flags & AT_PACKED) != 0, .anon = true};
+        BufAppend(&p->drafts, &f, sizeof(f));
+        named++;
+      }
+      ps_advance(p);
+      continue;
+    }
+    for (;;) {
+      Declarator d;
+      FieldDraft f = {.bit_width = -1};
+      if (ps_is(p, TOK_COLON)) {
+        memset(&d, 0, sizeof(d));
+        d.type = ds.type;
+        d.loc = p->tok.loc;
+      } else {
+        p->invalid_pending = ds.ts == TS_ERROR;
+        ps_declarator(p, &d, D_NAMED, ds.type);
+        if (d.knr && d.pcount > 0) {
+          ps_knr_error(p, d.knr_loc);
+          d.invalid = true;
+        }
+        if (d.name == 0 && !d.invalid) {
+          ps_expected(p, "member name or ';' after declaration specifiers");
+          ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+          break;
+        }
+      }
+      ps_attributes(p, &d.attrs);
+      TypeId t = d.type;
+      char b[200];
+      if (ps_accept(p, TOK_COLON)) {
+        Operand op;
+        u32 wloc = p->tok.loc;
+        ps_cond_expr(p, &op);
+        i64 w = 0;
+        if (op.kind == OK_ERROR) {
+          w = 1;
+        } else if (!ps_fold_int(p, &op, &w)) {
+          ps_error(p, wloc, "expression is not an integer constant expression");
+          w = 1;
+        }
+        bool ok = true;
+        if (!type_is_integer(&p->tt, t)) {
+          if (d.name) {
+            ps_error(p, d.loc, "bit-field '%.*s' has non-integral type '%s'",
+                     PS_NAME(p, d.name), ps_type_str(p, t, b, sizeof(b)));
+          } else {
+            ps_error(p, wloc, "anonymous bit-field has non-integral type '%s'",
+                     ps_type_str(p, t, b, sizeof(b)));
+          }
+          ok = false;
+        } else if (w < 0) {
+          if (d.name) {
+            ps_error(p, wloc, "bit-field '%.*s' has negative width (%lld)",
+                     PS_NAME(p, d.name), (long long)w);
+          } else {
+            ps_error(p, wloc, "anonymous bit-field has negative width (%lld)",
+                     (long long)w);
+          }
+          ok = false;
+        } else if (w == 0 && d.name) {
+          ps_error(p, d.loc, "named bit-field '%.*s' has zero width", PS_NAME(p, d.name));
+          ok = false;
+        } else if ((u64)w > type_int_bits(&p->tt, t) &&
+                   type_int_kind(&p->tt, t) != TY_BOOL) {
+          if (d.name) {
+            ps_error(p, wloc, "width of bit-field '%.*s' (%lld bits) exceeds the width of its type (%u bits)",
+                     PS_NAME(p, d.name), (long long)w, type_int_bits(&p->tt, t));
+          } else {
+            ps_error(p, wloc, "width of anonymous bit-field (%lld bits) exceeds the width of its type (%u bits)",
+                     (long long)w, type_int_bits(&p->tt, t));
+          }
+          ok = false;
+        } else if (type_int_kind(&p->tt, t) == TY_BOOL && w > 1) {
+          if (d.name) {
+            ps_error(p, wloc, "width of bit-field '%.*s' (%lld bits) exceeds the width of its type (1 bit)",
+                     PS_NAME(p, d.name), (long long)w);
+          }
+          ok = false;
+        }
+        f.bit_width = ok ? (i32)w : -1;
+        if (!ok && w > 0) {
+          f.bit_width = -1;
+        }
+      } else if (ds.ts != TS_ERROR && !d.invalid) {
+        u8 k = type_kind(&p->tt, t);
+        if (k == TY_FUNC) {
+          ps_error(p, d.loc, "field '%.*s' declared as a function", PS_NAME(p, d.name));
+          t = type_pointer(&p->tt, t);
+        } else if (!type_is_complete(&p->tt, t) &&
+                   !(k == TY_ARRAY && !(type_rec(&p->tt, t)->flags & TF_VLA))) {
+          ps_error(p, d.loc, "field has incomplete type '%s'",
+                   ps_type_str(p, t, b, sizeof(b)));
+          t = T_INT;
+        } else if (k == TY_ARRAY && (type_rec(&p->tt, t)->flags & TF_VLA)) {
+          ps_error(p, d.loc, "fields must have a constant size: 'variable length array in structure' extension will never be supported");
+          t = T_INT;
+        }
+      }
+      // A duplicate member name
+      if (d.name != 0) {
+        FieldDraft *all = (FieldDraft *)(void *)p->drafts.data;
+        u32 count = (u32)(p->drafts.len / sizeof(FieldDraft));
+        for (u32 k = mark; k < count; k++) {
+          if (all[k].name == d.name) {
+            ps_error(p, d.loc, "duplicate member '%.*s'", PS_NAME(p, d.name));
+            break;
+          }
+        }
+      }
+      f.name = d.name;
+      f.invalid = ds.ts == TS_ERROR || d.invalid;
+      if (f.invalid) {
+        t = T_INT;
+        f.bit_width = -1;
+      }
+      f.type = ps_apply_type_attrs(p, t, &d.attrs, d.loc);
+      u32 al = ds.align;
+      if (ds.attrs.aligned > al) {
+        al = ds.attrs.aligned;
+      }
+      if (d.attrs.aligned > al) {
+        al = d.attrs.aligned;
+      }
+      f.align = al;
+      f.packed = ((ds.attrs.flags | d.attrs.flags) & AT_PACKED) != 0;
+      // A flexible array member must come last
+      u32 count = (u32)(p->drafts.len / sizeof(FieldDraft));
+      if (count > mark && !f.invalid) {
+        FieldDraft *last = &((FieldDraft *)(void *)p->drafts.data)[count - 1];
+        TypeId lt = last->type;
+        if (type_kind(&p->tt, lt) == TY_ARRAY && !type_is_complete(&p->tt, lt) &&
+            last->bit_width < 0) {
+          ps_error(p, last->name ? d.loc : d.loc,
+                   "flexible array member '%.*s' with type '%s' is not at the end of struct",
+                   last->name ? (int)StrLen(ident_name(p->idents, last->name)) : 0,
+                   last->name ? ps_name(p, last->name) : "",
+                   ps_type_str(p, lt, b, sizeof(b)));
+          last->type = type_array(&p->tt, type_base(&p->tt, lt), 0, 0);
+        }
+      }
+      BufAppend(&p->drafts, &f, sizeof(f));
+      if (d.name) {
+        named++;
+      }
+      if (!ps_accept(p, TOK_COMMA)) {
+        break;
+      }
+    }
+    if (!ps_accept(p, TOK_SEMI)) {
+      if (ps_is(p, TOK_RBRACE)) {
+        // Clang warns about the missing ;
+      } else {
+        ps_expected_after(p, "';' at end of declaration list");
+        ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+        ps_accept(p, TOK_SEMI);
+      }
+    }
+  }
+  u32 count = (u32)(p->drafts.len / sizeof(FieldDraft));
+  FieldDraft *all = (FieldDraft *)(void *)p->drafts.data + mark;
+  u32 n = count - mark;
+  if (n > 0) {
+    FieldDraft *last = &all[n - 1];
+    if (type_kind(&p->tt, last->type) == TY_ARRAY &&
+        !type_is_complete(&p->tt, last->type) && last->bit_width < 0) {
+      if (named <= 1 && !is_union) {
+        ps_error(p, p->tok.loc, "flexible array member '%.*s' not allowed in otherwise empty struct",
+                 last->name ? (int)StrLen(ident_name(p->idents, last->name)) : 0,
+                 last->name ? ps_name(p, last->name) : "");
+      }
+    }
+  }
+  ps_expect(p, TOK_RBRACE);
+  ps_attributes(p, ra);
+  RecordAttrs attrs = {.packed = (ra->flags & AT_PACKED) != 0,
+                       .align = ra->aligned,
+                       .max_align = pack};
+  type_layout(&p->tt, rec, all, n, attrs);
+  p->drafts.len = (u64)mark * sizeof(FieldDraft);
+}
+
+static void ps_record_spec(Parser *p, DeclSpec *ds, u8 kind, u32 ctx) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  Attrs ra = {0};
+  ps_attributes(p, &ra);
+  u32 name = 0;
+  u32 name_loc = p->tok.loc;
+  if (ps_is(p, TOK_IDENT)) {
+    name = p->tok.payload;
+    ps_advance(p);
+  } else if (!ps_is(p, TOK_LBRACE)) {
+    ps_expected(p, "identifier or '{'");
+    ds->ts = TS_ERROR;
+    return;
+  }
+  ps_attributes(p, &ra);
+  TypeId t;
+  if (ps_is(p, TOK_LBRACE)) {
+    if (name != 0) {
+      t = ps_tag(p, kind, name, name_loc, true);
+      if (type_is_complete(&p->tt, t)) {
+        ps_error(p, name_loc, "redefinition of '%.*s'", PS_NAME(p, name));
+        ps_note(p, type_tag(&p->tt, t)->def_loc, "previous definition is here");
+        t = type_tagged(&p->tt, kind, name, name_loc);
+      }
+    } else {
+      t = type_tagged(&p->tt, kind, 0, loc);
+      ds->anon_record = true;
+    }
+    type_tag(&p->tt, t)->def_loc = name_loc;
+    ps_advance(p);
+    ps_record_body(p, t, &ra);
+    ds->tag_defined = true;
+  } else {
+    bool alone = ps_is(p, TOK_SEMI) && !ps_has_type_spec(ds) &&
+                 ctx != DS_PARAM && ctx != DS_TYPE;
+    t = ps_tag(p, kind, name, name_loc, alone);
+  }
+  ds->tag_only = true;
+  if (ds->ts == TS_NONE) {
+    ds->ts = TS_TYPE;
+    ds->ts_loc = loc;
+  }
+  ds->type = t;
+}
+
+static void ps_enum_spec(Parser *p, DeclSpec *ds, u32 ctx) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  Attrs ea = {0};
+  ps_attributes(p, &ea);
+  u32 name = 0;
+  u32 name_loc = p->tok.loc;
+  if (ps_is(p, TOK_IDENT)) {
+    name = p->tok.payload;
+    ps_advance(p);
+  } else if (!ps_is(p, TOK_LBRACE) && !ps_is(p, TOK_COLON)) {
+    ps_expected(p, "identifier or '{'");
+    ds->ts = TS_ERROR;
+    return;
+  }
+  ps_attributes(p, &ea);
+  TypeId fixed = 0;
+  if (ps_is(p, TOK_COLON) && ctx != DS_MEMBER) {
+    ps_advance(p);
+    fixed = TY_UNQUAL(ps_type_name(p));
+  }
+  TypeId t;
+  if (ps_is(p, TOK_LBRACE)) {
+    if (name != 0) {
+      t = ps_tag(p, TY_ENUM, name, name_loc, true);
+      if (type_is_complete(&p->tt, t)) {
+        ps_error(p, name_loc, "redefinition of '%.*s'", PS_NAME(p, name));
+        ps_note(p, type_tag(&p->tt, t)->def_loc, "previous definition is here");
+        t = type_tagged(&p->tt, TY_ENUM, name, name_loc);
+      }
+    } else {
+      t = type_tagged(&p->tt, TY_ENUM, 0, loc);
+    }
+    type_tag(&p->tt, t)->def_loc = name_loc;
+    ps_advance(p);
+    i64 next = 0;
+    bool next_ok = true;
+    i64 lo = 0, hi = 0;
+    bool any = false;
+    u32 first = (u32)(p->decls.len / sizeof(Decl));
+    while (!ps_is(p, TOK_RBRACE) && !ps_is(p, PP_TOK_EOF)) {
+      if (!ps_is(p, TOK_IDENT)) {
+        ps_expected(p, "identifier");
+        ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+        break;
+      }
+      u32 en = p->tok.payload;
+      u32 eloc = p->tok.loc;
+      ps_advance(p);
+      Attrs ca = {0};
+      ps_attributes(p, &ca);
+      i64 v = next;
+      if (ps_accept(p, TOK_ASSIGN)) {
+        Operand op;
+        u32 vloc = p->tok.loc;
+        ps_cond_expr(p, &op);
+        if (op.kind != OK_ERROR) {
+          ps_rvalue(p, &op);
+          if (!ps_fold_int(p, &op, &v)) {
+            ps_error(p, vloc, "expression is not an integer constant expression");
+            v = next;
+          } else if (!type_is_signed(&p->tt, op.type) && v < 0 &&
+                     type_int_bits(&p->tt, op.type) == 64) {
+            // A large unsigned value: kept as its bits
+          }
+        }
+      } else if (!next_ok) {
+        ps_error(p, eloc, "overflow in enumeration value");
+      }
+      u32 prev = ps_lookup(p, en);
+      if (prev != 0 && ps_decl(p, prev)->depth == p->depth) {
+        Decl *pd = ps_decl(p, prev);
+        if (pd->kind == DK_ENUM_CONST) {
+          ps_error(p, eloc, "redefinition of enumerator '%.*s'", PS_NAME(p, en));
+        } else {
+          ps_error(p, eloc, "redefinition of '%.*s' as different kind of symbol",
+                   PS_NAME(p, en));
+        }
+        ps_note(p, pd->loc, "previous definition is here");
+      }
+      TypeId ct = (v >= INT32_MIN && v <= INT32_MAX) ? T_INT
+                  : (v >= 0 && v <= (i64)UINT32_MAX) ? T_UINT
+                                                     : T_LONG;
+      Decl ed = {.name = en,
+                 .type = ct,
+                 .loc = eloc,
+                 .kind = DK_ENUM_CONST,
+                 .depth = p->depth,
+                 .value = v};
+      u32 di = ps_new_decl(p, ed);
+      ps_bind(p, 0, en, di);
+      if (!any || v < lo) {
+        lo = v;
+      }
+      if (!any || v > hi) {
+        hi = v;
+      }
+      any = true;
+      next_ok = v != INT64_MAX;
+      next = v + (next_ok ? 1 : 0);
+      if (!ps_accept(p, TOK_COMMA)) {
+        break;
+      }
+    }
+    ps_expect(p, TOK_RBRACE);
+    ps_attributes(p, &ea);
+    // The underlying type, as GCC and Clang pick it
+    TypeId ut;
+    if (fixed != 0) {
+      ut = fixed;
+    } else if (ea.flags & AT_PACKED) {
+      if (lo >= 0) {
+        ut = hi <= 0xFF ? T_UCHAR : hi <= 0xFFFF ? T_USHORT : hi <= (i64)UINT32_MAX ? T_UINT : T_ULONG;
+      } else {
+        ut = (lo >= -128 && hi <= 127) ? T_SCHAR
+             : (lo >= -32768 && hi <= 32767) ? T_SHORT
+             : (lo >= INT32_MIN && hi <= INT32_MAX) ? T_INT : T_LONG;
+      }
+    } else if (lo >= 0) {
+      ut = hi <= (i64)UINT32_MAX ? T_UINT : T_ULONG;
+    } else {
+      ut = (lo >= INT32_MIN && hi <= INT32_MAX) ? T_INT : T_LONG;
+    }
+    Type *r = type_rec(&p->tt, t);
+    r->base = ut;
+    r->flags |= TF_COMPLETE;
+    r->size = (u32)type_size(&p->tt, ut);
+    r->align_log2 = type_rec(&p->tt, ut)->align_log2;
+    // Enumerators that do not fit int take the enum's type
+    u32 last = (u32)(p->decls.len / sizeof(Decl));
+    for (u32 k = first; k < last; k++) {
+      Decl *e = ps_decl(p, k);
+      if (e->kind == DK_ENUM_CONST && e->type != T_INT) {
+        e->type = ut;
+      }
+    }
+    ds->tag_defined = true;
+  } else {
+    bool alone = ps_is(p, TOK_SEMI) && !ps_has_type_spec(ds) &&
+                 ctx != DS_PARAM && ctx != DS_TYPE;
+    t = ps_tag(p, TY_ENUM, name, name_loc, alone);
+    if (fixed != 0 && !type_is_complete(&p->tt, t)) {
+      Type *r = type_rec(&p->tt, t);
+      r->base = fixed;
+      r->flags |= TF_COMPLETE;
+      r->size = (u32)type_size(&p->tt, fixed);
+      r->align_log2 = type_rec(&p->tt, fixed)->align_log2;
+    } else if (!type_is_complete(&p->tt, t)) {
+      // A forward reference to an enum: Clang allows it as an extension
+      // with the size of int
+      Type *r = type_rec(&p->tt, t);
+      r->size = 4;
+      r->align_log2 = 2;
+    }
+  }
+  ds->tag_only = true;
+  if (ds->ts == TS_NONE) {
+    ds->ts = TS_TYPE;
+    ds->ts_loc = loc;
+  }
+  ds->type = t;
+}
+
+// --------------------------------------
+// Declarations
+
+// The declaration with linkage that a block-scope extern declaration
+// refers to, following the names it hides
+static u32 ps_linked_decl(const Parser *p, u32 d) {
+  while (d != 0) {
+    const Decl *x = ps_decl(p, d);
+    if (x->linkage != LINK_NONE) {
+      return d;
+    }
+    d = x->shadow;
+  }
+  return 0;
+}
+
+// Declares what a declarator names. Returns the declaration's index.
+static u32 ps_declare(Parser *p, const DeclSpec *ds, Declarator *d,
+                      bool has_init, bool is_def) {
+  char b1[200], b2[200];
+  u32 name = d->name;
+  TypeId t = d->type;
+  u8 kind = ds->storage == SC_TYPEDEF ? DK_TYPEDEF
+            : type_kind(&p->tt, t) == TY_FUNC ? DK_FUNC
+                                              : DK_VAR;
+  if (d->invalid || ds->ts == TS_ERROR) {
+    // Clang declares it as invalid, which silences what follows from it
+    if (name == 0) {
+      return 0;
+    }
+    u32 prev = ps_lookup(p, name);
+    if (prev != 0 && ps_decl(p, prev)->depth == p->depth) {
+      return prev;
+    }
+    // A typedef whose specifiers were right keeps the type it recovered
+    // to: Clang's uses of it see that type
+    bool typed = kind == DK_TYPEDEF && ds->ts != TS_ERROR;
+    Decl x = {.name = name,
+              .type = kind == DK_FUNC || typed ? t : T_INT,
+              .loc = d->loc,
+              .kind = kind,
+              .storage = ds->storage,
+              .flags = typed ? 0 : DF_INVALID,
+              .linkage = kind == DK_TYPEDEF ? LINK_NONE : LINK_EXTERNAL,
+              .depth = p->depth,
+              .shadow = prev};
+    u32 di = ps_new_decl(p, x);
+    ps_bind(p, 0, name, di);
+    return di;
+  }
+  Attrs attrs = ds->attrs;
+  attrs.flags |= d->attrs.flags;
+  if (d->attrs.aligned > attrs.aligned) {
+    attrs.aligned = d->attrs.aligned;
+  }
+  if (d->attrs.mode != MODE_NONE) {
+    attrs.mode = d->attrs.mode;
+  }
+  if (d->attrs.vector_size) {
+    attrs.vector_size = d->attrs.vector_size;
+  }
+  if (d->attrs.ext_vector) {
+    attrs.ext_vector = d->attrs.ext_vector;
+  }
+  if (kind != DK_FUNC && (d->attrs.mode || d->attrs.vector_size || d->attrs.ext_vector)) {
+    t = ps_apply_type_attrs(p, t, &d->attrs, d->loc);
+  }
+  if (kind == DK_TYPEDEF && (attrs.flags & AT_ALIGNED) && attrs.aligned) {
+    // An aligned attribute on a typedef can lower the alignment too
+    t = ps_realign(p, t, attrs.aligned);
+  }
+  u8 sc = ds->storage;
+  if (kind == DK_FUNC) {
+    if (ds->thread) {
+      ps_error(p, d->loc, "'_Thread_local' is only allowed on variable declarations");
+    }
+    if (p->depth > 0 && sc == SC_STATIC) {
+      ps_error(p, d->loc, "function declared in block scope cannot have 'static' storage class");
+      sc = SC_EXTERN;
+    }
+    if (p->depth > 0 && (sc == SC_AUTO || sc == SC_REGISTER)) {
+      ps_error(p, d->loc, "illegal storage class on function");
+    }
+    if (has_init) {
+      ps_error(p, d->loc, "illegal initializer (only variables can be initialized)");
+    }
+  } else {
+    if (ds->is_inline && kind != DK_TYPEDEF) {
+      ps_error(p, ds->loc, "'inline' can only appear on functions");
+    }
+    if (ds->is_inline && kind == DK_TYPEDEF) {
+      ps_error(p, ds->loc, "'inline' can only appear on functions");
+    }
+    if (ds->noreturn) {
+      ps_error(p, ds->loc, "'_Noreturn' can only appear on functions");
+    }
+    if (kind == DK_TYPEDEF && has_init) {
+      ps_error(p, d->loc, "illegal initializer (only variables can be initialized)");
+    }
+  }
+  if (kind == DK_VAR) {
+    if (p->depth == 0 && (sc == SC_AUTO || sc == SC_REGISTER)) {
+      ps_error(p, d->loc, "illegal storage class on file-scoped variable");
+      sc = SC_NONE;
+    }
+    if (p->depth > 0 && sc == SC_EXTERN && has_init) {
+      ps_error(p, d->loc, "declaration of block scope identifier with linkage cannot have an initializer");
+    }
+    if (ds->thread && p->depth > 0 && sc != SC_STATIC && sc != SC_EXTERN) {
+      ps_error(p, d->loc, "'_Thread_local' variables must have global storage");
+    }
+    if (TY_UNQUAL(t) == T_VOID && sc != SC_EXTERN) {
+      ps_error(p, d->loc, "variable has incomplete type 'void'");
+      d->invalid = true;
+    }
+  }
+  // Linkage
+  u8 linkage = LINK_NONE;
+  u32 prev = name != 0 ? ps_lookup(p, name) : 0;
+  Decl *pd = prev != 0 ? ps_decl(p, prev) : NULL;
+  bool same_scope = pd != NULL && pd->depth == p->depth;
+  if (kind == DK_FUNC || (kind == DK_VAR && (p->depth == 0 || sc == SC_EXTERN))) {
+    if (sc == SC_STATIC) {
+      linkage = LINK_INTERNAL;
+    } else if (sc == SC_EXTERN || sc == SC_PRIVATE_EXTERN || kind == DK_FUNC) {
+      u32 linked = ps_linked_decl(p, prev);
+      if (linked != 0 && ps_decl(p, linked)->linkage == LINK_INTERNAL &&
+          (same_scope || p->depth > 0)) {
+        linkage = LINK_INTERNAL;
+      } else {
+        linkage = LINK_EXTERNAL;
+      }
+    } else {
+      linkage = LINK_EXTERNAL;
+    }
+  }
+  if (name == 0) {
+    return 0;
+  }
+  // A declaration with linkage in a block refers to the one outside
+  if (p->depth > 0 && linkage != LINK_NONE && !same_scope) {
+    u32 linked = ps_linked_decl(p, prev);
+    if (linked != 0) {
+      Decl *ld = ps_decl(p, linked);
+      if ((ld->kind == DK_FUNC || ld->kind == DK_VAR) &&
+          !type_compatible(&p->tt, ld->type, t) &&
+          !(ld->flags & DF_OVERLOADABLE)) {
+        if (kind == DK_FUNC) {
+          ps_error(p, d->loc, "conflicting types for '%.*s'", PS_NAME(p, name));
+        } else {
+          ps_error(p, d->loc, "redeclaration of '%.*s' with a different type: '%s' vs '%s'",
+                   PS_NAME(p, name), ps_type_str(p, t, b1, sizeof(b1)),
+                   ps_type_str(p, ld->type, b2, sizeof(b2)));
+        }
+        ps_note(p, ld->loc, "previous declaration is here");
+      }
+    }
+  }
+  // A builtin redeclared: Clang requires its own type
+  if (prev == 0 && kind == DK_FUNC && ps_builtin_conflicts(p, name, t)) {
+    ps_error(p, d->loc, "conflicting types for '%.*s'", PS_NAME(p, name));
+  }
+  // A function declared implicitly in a block that has ended
+  if (prev == 0 && p->depth == 0 && p->implicits.len > 0) {
+    const u32 *im = (const u32 *)(void *)p->implicits.data;
+    for (u32 k = 0; k < (u32)(p->implicits.len / 4); k++) {
+      const Decl *id = ps_decl(p, im[k]);
+      if (id->name != name) {
+        continue;
+      }
+      if (kind != DK_FUNC) {
+        ps_error(p, d->loc, "redefinition of '%.*s' as different kind of symbol",
+                 PS_NAME(p, name));
+        ps_note(p, id->loc, "previous definition is here");
+      } else if (!type_compatible(&p->tt, id->type, t)) {
+        ps_error(p, d->loc, "conflicting types for '%.*s'", PS_NAME(p, name));
+        ps_note(p, id->loc, "previous implicit declaration is here");
+      }
+      break;
+    }
+  }
+  if (same_scope) {
+    if (pd->kind != kind) {
+      bool params = pd->kind == DK_PARAM && kind == DK_VAR;
+      if (params) {
+        ps_error(p, d->loc, "redefinition of '%.*s'", PS_NAME(p, name));
+      } else {
+        ps_error(p, d->loc, "redefinition of '%.*s' as different kind of symbol",
+                 PS_NAME(p, name));
+      }
+      ps_note(p, pd->loc, "previous definition is here");
+      // Clang keeps the earlier declaration
+      return prev;
+    }
+    if (kind == DK_TYPEDEF) {
+      if (!type_compatible(&p->tt, pd->type, t) ||
+          TY_QUALS(pd->type) != TY_QUALS(t)) {
+        ps_error(p, d->loc, "typedef redefinition with different types ('%s' vs '%s')",
+                 ps_type_str(p, t, b1, sizeof(b1)),
+                 ps_type_str(p, pd->type, b2, sizeof(b2)));
+        ps_note(p, pd->loc, "previous definition is here");
+      }
+      return prev;
+    }
+    if (linkage == LINK_NONE || pd->linkage == LINK_NONE) {
+      // Two declarations in a block, at least one without linkage
+      if (sc == SC_EXTERN && pd->linkage == LINK_NONE) {
+        ps_error(p, d->loc, "extern declaration of '%.*s' follows non-extern declaration",
+                 PS_NAME(p, name));
+      } else if (pd->linkage != LINK_NONE && linkage == LINK_NONE) {
+        ps_error(p, d->loc, "non-extern declaration of '%.*s' follows extern declaration",
+                 PS_NAME(p, name));
+      } else {
+        ps_error(p, d->loc, "redefinition of '%.*s'", PS_NAME(p, name));
+      }
+      ps_note(p, pd->loc, "previous definition is here");
+      return prev;
+    }
+    bool overloadable = ((pd->flags & DF_OVERLOADABLE) != 0) ||
+                        (attrs.flags & AT_OVERLOADABLE);
+    if (overloadable) {
+      // Clang overloads these by type: each is its own function
+      u32 di = ps_new_decl(p, (Decl){.name = name, .type = t, .loc = d->loc,
+                                     .kind = kind, .storage = sc,
+                                     .flags = DF_OVERLOADABLE,
+                                     .linkage = linkage, .depth = p->depth,
+                                     .shadow = prev});
+      ps_bind(p, 0, name, di);
+      return di;
+    }
+    if (!type_compatible(&p->tt, pd->type, t)) {
+      if (pd->flags & DF_BUILTIN) {
+        // A library function redeclared otherwise: Clang warns
+        pd->type = t;
+        pd->flags &= (u16)~DF_BUILTIN;
+      } else if (kind == DK_FUNC) {
+        ps_error(p, d->loc, "conflicting types for '%.*s'", PS_NAME(p, name));
+        ps_note(p, pd->loc, "previous declaration is here");
+        return prev;
+      } else {
+        ps_error(p, d->loc, "redefinition of '%.*s' with a different type: '%s' vs '%s'",
+                 PS_NAME(p, name), ps_type_str(p, t, b1, sizeof(b1)),
+                 ps_type_str(p, pd->type, b2, sizeof(b2)));
+        ps_note(p, pd->loc, "previous definition is here");
+        return prev;
+      }
+    } else {
+      pd->type = type_composite(&p->tt, pd->type, t);
+    }
+    if (pd->linkage == LINK_EXTERNAL && sc == SC_STATIC) {
+      ps_error(p, d->loc, "static declaration of '%.*s' follows non-static declaration",
+               PS_NAME(p, name));
+      ps_note(p, pd->loc, "previous declaration is here");
+    } else if (pd->linkage == LINK_INTERNAL && kind == DK_VAR && sc == SC_NONE) {
+      ps_error(p, d->loc, "non-static declaration of '%.*s' follows static declaration",
+               PS_NAME(p, name));
+      ps_note(p, pd->loc, "previous declaration is here");
+    }
+    if (kind == DK_VAR && ((pd->flags & DF_THREAD) != 0) != ds->thread) {
+      if (ds->thread) {
+        ps_error(p, d->loc, "thread-local declaration of '%.*s' follows non-thread-local declaration",
+                 PS_NAME(p, name));
+      } else {
+        ps_error(p, d->loc, "non-thread-local declaration of '%.*s' follows thread-local declaration",
+                 PS_NAME(p, name));
+      }
+      ps_note(p, pd->loc, "previous declaration is here");
+    }
+    if (is_def && (pd->flags & DF_DEFINED)) {
+      ps_error(p, d->loc, "redefinition of '%.*s'", PS_NAME(p, name));
+      ps_note(p, pd->loc, "previous definition is here");
+    }
+    if (is_def) {
+      pd->flags |= DF_DEFINED;
+      pd->loc = d->loc;
+    }
+    pd->flags &= (u16)~DF_IMPLICIT;
+    if (ds->is_inline) {
+      pd->flags |= DF_INLINE;
+    }
+    if (attrs.flags & AT_UNAVAILABLE) {
+      pd->flags |= DF_UNAVAILABLE;
+    }
+    return prev;
+  }
+  if (kind == DK_FUNC && (pd == NULL || p->depth == 0)) {
+    // A function declared before only implicitly, or in a block
+    u32 linked = ps_linked_decl(p, prev);
+    if (linked != 0 && ps_decl(p, linked)->kind == DK_FUNC && p->depth == 0) {
+      Decl *ld = ps_decl(p, linked);
+      if (!type_compatible(&p->tt, ld->type, t)) {
+        if (!(ld->flags & DF_BUILTIN)) {
+          ps_error(p, d->loc, "conflicting types for '%.*s'", PS_NAME(p, name));
+          ps_note(p, ld->loc, "previous declaration is here");
+        }
+      } else {
+        t = type_composite(&p->tt, ld->type, t);
+      }
+    }
+  }
+  u8 flags = 0;
+  if (is_def) {
+    flags |= DF_DEFINED;
+  }
+  if (ds->is_inline) {
+    flags |= DF_INLINE;
+  }
+  if (attrs.flags & AT_OVERLOADABLE) {
+    flags |= DF_OVERLOADABLE;
+  }
+  if (attrs.flags & AT_UNAVAILABLE) {
+    flags |= DF_UNAVAILABLE;
+  }
+  if (ds->thread) {
+    flags |= DF_THREAD;
+  }
+  u32 di = ps_new_decl(p, (Decl){.name = name,
+                                 .type = t,
+                                 .loc = d->loc,
+                                 .kind = kind,
+                                 .storage = sc,
+                                 .flags = flags,
+                                 .linkage = linkage,
+                                 .depth = p->depth,
+                                 .shadow = prev});
+  ps_bind(p, 0, name, di);
+  return di;
+}
+
+static void ps_static_assert(Parser *p) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  if (!ps_expect(p, TOK_LPAREN)) {
+    ps_skip_until(p, SKIP_SEMI, true);
+    return;
+  }
+  Operand op;
+  u32 eloc = p->tok.loc;
+  ps_cond_expr(p, &op);
+  i64 v = 1;
+  bool known = false;
+  if (op.kind != OK_ERROR) {
+    ps_rvalue(p, &op);
+    if (!ps_fold_int(p, &op, &v)) {
+      ps_error(p, eloc, "static assertion expression is not an integral constant expression");
+    } else {
+      known = true;
+    }
+  }
+  if (ps_accept(p, TOK_COMMA)) {
+    if (!ps_is(p, TOK_STRING)) {
+      ps_expected(p, "string literal");
+    }
+    while (ps_is(p, TOK_STRING)) {
+      ps_advance(p);
+    }
+  }
+  ps_expect(p, TOK_RPAREN);
+  if (known && v == 0) {
+    ps_error(p, eloc, "static assertion failed");
+  }
+  (void)loc;
+  if (!ps_accept(p, TOK_SEMI)) {
+    ps_expected_after(p, "';' after static_assert");
+  }
+}
+
+static void ps_function_def(Parser *p, DeclSpec *ds, Declarator *d);
+
+// Skips a declaration that went wrong, as Clang does
+static void ps_skip_malformed(Parser *p) {
+  for (;;) {
+    switch (p->tok.kind) {
+    case TOK_LBRACE:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RBRACE, true);
+      if (ps_is(p, TOK_COMMA) || ps_is(p, TOK_LBRACE)) {
+        continue;
+      }
+      ps_accept(p, TOK_SEMI);
+      return;
+    case TOK_LBRACKET:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RBRACKET, true);
+      continue;
+    case TOK_LPAREN:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_RPAREN, true);
+      continue;
+    case TOK_RBRACE:
+    case PP_TOK_EOF:
+      return;
+    case TOK_SEMI:
+      ps_advance(p);
+      return;
+    default:
+      ps_advance(p);
+      break;
+    }
+  }
+}
+
+// Parses an initializer without checking it against a type, for a
+// declaration that is invalid
+static void ps_init_skip(Parser *p) {
+  if (!ps_is(p, TOK_LBRACE)) {
+    Operand op;
+    ps_assign(p, &op);
+    return;
+  }
+  ps_advance(p);
+  while (!ps_is(p, TOK_RBRACE) && !ps_is(p, PP_TOK_EOF) && !p->stop) {
+    while (ps_is(p, TOK_DOT) || ps_is(p, TOK_LBRACKET)) {
+      if (ps_accept(p, TOK_DOT)) {
+        ps_accept(p, TOK_IDENT);
+      } else {
+        ps_advance(p);
+        Operand op;
+        ps_cond_expr(p, &op);
+        if (ps_accept(p, TOK_ELLIPSIS)) {
+          ps_cond_expr(p, &op);
+        }
+        ps_expect(p, TOK_RBRACKET);
+      }
+    }
+    ps_accept(p, TOK_ASSIGN);
+    u32 errors = p->pp->errors;
+    ps_init_skip(p);
+    if (!ps_accept(p, TOK_COMMA)) {
+      if (p->pp->errors != errors) {
+        // After a bad element, Clang skips to the '}' without a word
+        ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+      }
+      break;
+    }
+  }
+  if (!ps_accept(p, TOK_RBRACE)) {
+    ps_expected_after(p, "'}'");
+    ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+    ps_accept(p, TOK_RBRACE);
+  }
+}
+
+// Whether the token after a function declarator makes the declaration not a
+// definition, as Clang decides
+static bool ps_is_decl_after_declarator(Parser *p) {
+  return ps_is(p, TOK_ASSIGN) || ps_is(p, TOK_COMMA) || ps_is(p, TOK_SEMI) ||
+         ps_is_kw(p, ID_ASM) || ps_is_kw(p, ID___ATTRIBUTE__);
+}
+
+// After an initializer with an error, Clang skips to the next declarator or
+// the end of the declaration without a word
+static void ps_skip_bad_init(Parser *p, u32 errors_before) {
+  if (p->pp->errors != errors_before && !ps_is(p, TOK_COMMA) && !ps_is(p, TOK_SEMI)) {
+    ps_skip_until(p, SKIP_COMMA | SKIP_SEMI, false);
+  }
+}
+
+// The declarators of a declaration whose specifiers are parsed
+static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
+  bool first = true;
+  for (;;) {
+    Declarator d;
+    p->implicit_pending = first && ds->implicit_int;
+    p->invalid_pending = ds->ts == TS_ERROR;
+    ps_declarator(p, &d, D_NAMED, ds->type);
+    if (d.name == 0) {
+      if (!d.invalid) {
+        ps_error(p, p->tok.loc, "expected identifier or '('");
+      }
+      ps_skip_malformed(p);
+      return;
+    }
+    if (first && d.is_fn && file && ps_is_kw(p, ID___ATTRIBUTE__)) {
+      // GNU attributes may come between a definition's declarator and its
+      // body
+      ps_attributes(p, &d.attrs);
+      if (ps_is(p, TOK_LBRACE)) {
+        if (d.implicit_deferred) {
+          ps_implicit_int(p, d.loc);
+        }
+        ps_function_def(p, ds, &d);
+        return;
+      }
+    }
+    if (first && d.is_fn && !ps_is_decl_after_declarator(p)) {
+      if (!file) {
+        if (ps_is(p, TOK_LBRACE)) {
+          ps_error(p, p->tok.loc, "function definition is not allowed here");
+          ps_advance(p);
+          ps_skip_until(p, SKIP_RBRACE, true);
+          return;
+        }
+      } else {
+        if (!ps_is(p, TOK_LBRACE) && !(d.knr && ps_starts_specs(p))) {
+          ps_error(p, p->tok.loc, "expected function body after function declarator");
+          ps_skip_until(p, SKIP_LBRACE | SKIP_SEMI, false);
+          if (!ps_is(p, TOK_LBRACE)) {
+            return;
+          }
+        }
+        if (d.implicit_deferred) {
+          ps_implicit_int(p, d.loc);
+        }
+        ps_function_def(p, ds, &d);
+        return;
+      }
+    }
+    if (d.implicit_deferred) {
+      ps_implicit_int(p, d.loc);
+    }
+    if (d.knr && d.pcount > 0) {
+      ps_knr_error(p, d.knr_loc);
+    }
+    ps_attributes(p, &d.attrs);
+    ps_asm_label(p);
+    ps_attributes(p, &d.attrs);
+    first = false;
+    bool has_init = ps_is(p, TOK_ASSIGN);
+    if (ds->auto_type && !has_init) {
+      ps_error(p, d.loc, "declaration of variable '%.*s' with deduced type '__auto_type' requires an initializer",
+               PS_NAME(p, d.name));
+    }
+    u32 di = 0;
+    if (!ds->auto_type) {
+      di = ps_declare(p, ds, &d, has_init, has_init && ds->storage != SC_EXTERN);
+    }
+    Decl *x = di ? ps_decl(p, di) : NULL;
+    u32 init_errors = p->pp->errors;
+    if (has_init && (d.invalid || ds->ts == TS_ERROR)) {
+      ps_advance(p);
+      ps_init_skip(p);
+      ps_skip_bad_init(p, init_errors);
+    } else if (has_init) {
+      u32 iloc = p->tok.loc;
+      ps_advance(p);
+      bool is_static = p->depth == 0 || ds->storage == SC_STATIC ||
+                       ds->storage == SC_EXTERN;
+      if (ds->auto_type) {
+        Operand op;
+        ps_assign(p, &op);
+        if (op.kind != OK_ERROR) {
+          ps_rvalue(p, &op);
+        }
+        d.type = TY_UNQUAL(op.type) | ds->quals;
+        di = ps_declare(p, ds, &d, true, true);
+      } else {
+        TypeId t = x ? x->type : d.type;
+        bool bad = x == NULL || x->kind != DK_VAR || d.invalid;
+        if (!bad && !type_is_complete(&p->tt, t) &&
+            type_kind(&p->tt, t) != TY_ARRAY) {
+          char b[200];
+          ps_error(p, d.loc, "variable has incomplete type '%s'",
+                   ps_type_str(p, t, b, sizeof(b)));
+          bad = true;
+        }
+        if (!bad && type_kind(&p->tt, t) == TY_ARRAY &&
+            (type_rec(&p->tt, t)->flags & TF_VLA)) {
+          ps_error(p, iloc, "variable-sized object may not be initialized");
+          bad = true;
+        }
+        (void)iloc;
+        p->init_const = false;
+        if (ps_initializer(p, &t, is_static, d.loc) && !bad && x != NULL) {
+          ps_decl(p, di)->type = t;
+          // Clang folds reads of it where a constant is needed
+          if (p->init_const && (TY_QUALS(t) & TQ_CONST) && !(TY_QUALS(t) & TQ_VOLATILE) &&
+              type_is_integer(&p->tt, t)) {
+            ps_decl(p, di)->flags |= DF_CONST_INIT;
+          }
+        }
+      }
+      ps_skip_bad_init(p, init_errors);
+    } else if (x != NULL && x->kind == DK_VAR && !(x->flags & DF_INVALID)) {
+      TypeId t = x->type;
+      char b[200];
+      if (!type_is_complete(&p->tt, t) && ds->storage != SC_EXTERN &&
+          TY_UNQUAL(t) != T_VOID && !(type_rec(&p->tt, t)->flags & TF_VLA)) {
+        if (type_kind(&p->tt, t) == TY_ARRAY) {
+          if (p->depth > 0) {
+            ps_error(p, d.loc, "definition of variable with array type needs an explicit size or an initializer");
+          }
+        } else if (p->depth > 0 || ds->storage == SC_STATIC) {
+          ps_error(p, d.loc, "variable has incomplete type '%s'",
+                   ps_type_str(p, t, b, sizeof(b)));
+        } else {
+          x->flags |= DF_TENTATIVE;
+        }
+      }
+      if (type_kind(&p->tt, t) == TY_ARRAY &&
+          (type_rec(&p->tt, t)->flags & TF_VLA)) {
+        if (p->depth == 0) {
+          ps_error(p, d.loc, "variable length array declaration not allowed at file scope");
+        } else if (ds->storage == SC_STATIC) {
+          ps_error(p, d.loc, "variable length array declaration cannot have 'static' storage duration");
+        } else if (ds->storage == SC_EXTERN) {
+          ps_error(p, d.loc, "variable length array declaration cannot have 'extern' linkage");
+        }
+      }
+    } else if (x != NULL && x->kind == DK_TYPEDEF && p->depth == 0 &&
+               type_kind(&p->tt, x->type) == TY_ARRAY &&
+               (type_rec(&p->tt, x->type)->flags & TF_VLA)) {
+      ps_error(p, d.loc, "variably modified type declaration not allowed at file scope");
+    }
+    if (ps_accept(p, TOK_COMMA)) {
+      continue;
+    }
+    break;
+  }
+  if (!ps_accept(p, TOK_SEMI)) {
+    if (ps_is(p, TOK_RPAREN) || ps_is(p, TOK_RBRACKET)) {
+      ps_error(p, p->tok.loc, "extraneous '%s' before ';'",
+               ps_is(p, TOK_RPAREN) ? ")" : "]");
+      ps_advance(p);
+      ps_accept(p, TOK_SEMI);
+      return;
+    }
+    ps_expected_after(p, file ? "';' after top level declarator"
+                              : "';' at end of declaration");
+    if (!ps_starts_specs(p)) {
+      ps_skip_malformed(p);
+    }
+  }
+}
+
+// A declaration at file scope or in a block, the current token starting it
+static void ps_declaration(Parser *p, bool file) {
+  if (ps_is_kw(p, ID__STATIC_ASSERT)) {
+    ps_static_assert(p);
+    return;
+  }
+  u32 loc = p->tok.loc;
+  DeclSpec ds;
+  if (!ps_decl_specs(p, &ds, file ? DS_FILE : DS_BLOCK)) {
+    // Only reached at file scope: an identifier starting a declaration
+    // without a type
+    memset(&ds, 0, sizeof(ds));
+    ds.loc = loc;
+    ds.implicit_int = true;
+    ds.type = T_INT;
+    if (!ps_is(p, TOK_IDENT) && !ps_is(p, TOK_STAR) && !ps_is(p, TOK_LPAREN)) {
+      ps_error(p, loc, "expected identifier or '('");
+      ps_skip_malformed(p);
+      return;
+    }
+  }
+  if (ps_is(p, TOK_SEMI)) {
+    // No declarators: a tag declaration, or nothing at all, which Clang
+    // warns about
+    if (ds.storage != SC_NONE && ds.tag_only && !ds.implicit_int) {
+      // 'static struct S {...};': the storage class is ignored, a warning
+    }
+    if (ds.implicit_int && !ds.tag_only && ds.ts == TS_NONE &&
+        ds.width == TW_NONE && ds.sign == TSIGN_NONE) {
+      // 'static;' or 'const;'
+    }
+    ps_advance(p);
+    return;
+  }
+  ps_init_declarators(p, &ds, file);
+}
+
+// --------------------------------------
+// Function definitions
+
+static void ps_resolve_labels(Parser *p) {
+  const u32 *ids = (const u32 *)(void *)p->label_ids.data;
+  u32 n = (u32)(p->label_ids.len / 4);
+  for (u32 k = 0; k < n; k++) {
+    Label *l = &p->labels[ids[k]];
+    if (l->used && !l->defined) {
+      ps_error(p, l->loc, "use of undeclared label '%.*s'", PS_NAME(p, ids[k]));
+    }
+    memset(l, 0, sizeof(*l));
+  }
+  BufReset(&p->label_ids);
+}
+
+static void ps_function_def(Parser *p, DeclSpec *ds, Declarator *d) {
+  TypeId ret = type_base(&p->tt, d->type);
+  char b[200];
+  if (!type_is_void(ret) && !type_is_complete(&p->tt, ret)) {
+    ps_error(p, d->loc, "incomplete result type '%s' in function definition",
+             ps_type_str(p, ret, b, sizeof(b)));
+  }
+  u32 pstart = d->pstart, pcount = d->pcount;
+  // An old-style definition: the parameters' declarations before the body
+  if (d->knr) {
+    ps_scope_push(p, 0);
+    while (ps_starts_specs(p)) {
+      DeclSpec pds;
+      ps_decl_specs(p, &pds, DS_BLOCK);
+      for (;;) {
+        Declarator pd;
+        ps_declarator(p, &pd, D_NAMED, pds.type);
+        bool found = false;
+        for (u32 k = 0; k < pcount; k++) {
+          u32 di = ps_param_pairs(p)[pstart + 2 * (pstart * 0 + k) + 1];
+          Decl *x = ps_decl(p, di);
+          if (x->name == pd.name && pd.name != 0) {
+            TypeId t = pd.type;
+            u8 k2 = type_kind(&p->tt, t);
+            if (k2 == TY_ARRAY) {
+              t = type_pointer(&p->tt, type_base(&p->tt, t));
+            } else if (k2 == TY_FUNC) {
+              t = type_pointer(&p->tt, t);
+            }
+            x->type = t;
+            ((u32 *)(void *)p->params.data)[pstart + 2 * k] = t;
+            found = true;
+          }
+        }
+        if (!found && pd.name != 0) {
+          ps_error(p, pd.loc, "parameter named '%.*s' is missing", PS_NAME(p, pd.name));
+        }
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+      }
+      ps_expect(p, TOK_SEMI);
+    }
+    ps_scope_pop(p);
+    for (u32 k = 0; k < pcount; k++) {
+      u32 di = ps_param_pairs(p)[pstart + 2 * k + 1];
+      Decl *x = ps_decl(p, di);
+      if (x->type == T_INT && x->spare == 0) {
+        // Not declared: int, which C99 and later do not allow
+      }
+    }
+    // The function's type keeps no prototype
+  }
+  u32 fn = ps_declare(p, ds, d, false, true);
+  if (!ps_is(p, TOK_LBRACE)) {
+    ps_expected(p, "function body after function declarator");
+    ps_skip_malformed(p);
+    return;
+  }
+  TypeId saved_ret = p->fn_ret;
+  u32 saved_fn = p->fn_decl;
+  bool saved_in = p->in_fn;
+  p->fn_ret = ret;
+  p->fn_decl = fn;
+  p->in_fn = true;
+  ps_scope_push(p, 0);
+  for (u32 k = 0; k < pcount; k++) {
+    u32 di = ps_param_pairs(p)[pstart + 2 * k + 1];
+    Decl *x = ps_decl(p, di);
+    if (x->name != 0) {
+      x->depth = p->depth;
+      u32 prev = ps_lookup(p, x->name);
+      x->shadow = prev;
+      ps_bind(p, 0, x->name, di);
+    }
+    if (!type_is_complete(&p->tt, x->type)) {
+      ps_error(p, x->loc, "variable has incomplete type '%s'",
+               ps_type_str(p, x->type, b, sizeof(b)));
+    }
+  }
+  ps_compound_stmt(p, false);
+  ps_scope_pop(p);
+  ps_resolve_labels(p);
+  p->fn_ret = saved_ret;
+  p->fn_decl = saved_fn;
+  p->in_fn = saved_in;
+}
+
+// --------------------------------------
+// Initializers
+//
+// An initializer list is checked against the object with a stack of
+// frames, one per aggregate being filled. Braces push an explicit frame; an
+// element that does not fit the subobject it meets descends into it, which
+// pushes implicit frames, popped again when they are full: that is brace
+// elision. A designator goes back to the innermost explicit frame and walks
+// down from there.
+
+typedef struct {
+  TypeId type;
+  u64 index;    // the next member or element
+  u64 count;    // members, or the array's length, or UINT64_MAX
+  u64 max;      // the highest index filled, plus one
+  bool brace;   // an explicit frame
+} InitFrame;
+
+static u64 ps_init_count(Parser *p, TypeId t) {
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ARRAY) {
+    return type_is_complete(&p->tt, t) ? type_array_length(&p->tt, t) : UINT64_MAX;
+  }
+  if (k == TY_VECTOR) {
+    return type_rec(&p->tt, t)->extra;
+  }
+  if (k == TY_STRUCT || k == TY_UNION) {
+    // Unnamed bit-fields are skipped, which ps_init_sub does
+    return type_tag(&p->tt, t)->field_count;
+  }
+  return 1;
+}
+
+static bool ps_is_aggregate(Parser *p, TypeId t) {
+  u8 k = type_kind(&p->tt, t);
+  return k == TY_ARRAY || k == TY_STRUCT || k == TY_UNION || k == TY_VECTOR;
+}
+
+// The type of a frame's subobject at its index; skips unnamed bit-fields
+static TypeId ps_init_sub(Parser *p, InitFrame *f) {
+  u8 k = type_kind(&p->tt, f->type);
+  if (k == TY_ARRAY || k == TY_VECTOR) {
+    return type_base(&p->tt, f->type);
+  }
+  const TagInfo *info = type_tag(&p->tt, f->type);
+  const Field *fs = type_fields(&p->tt);
+  while (f->index < info->field_count) {
+    const Field *x = &fs[info->field_start + f->index];
+    if (x->name != 0 || (x->flags & FF_ANON)) {
+      return x->type;
+    }
+    f->index++;
+  }
+  return T_INT;
+}
+
+// Whether a char or wide array can be initialized by the string operand
+static bool ps_string_fits(Parser *p, TypeId array, const Operand *op) {
+  if (!(op->flags & OF_STRING) || type_kind(&p->tt, array) != TY_ARRAY) {
+    return false;
+  }
+  TypeId elem = TY_UNQUAL(type_base(&p->tt, array));
+  TypeId selem = TY_UNQUAL(type_base(&p->tt, op->type));
+  u8 ek = type_kind(&p->tt, elem), sk = type_kind(&p->tt, selem);
+  if (ps_is_char_kind(sk)) {
+    return ps_is_char_kind(ek);
+  }
+  if (!type_is_integer(&p->tt, elem)) {
+    return false;
+  }
+  return type_size(&p->tt, elem) == type_size(&p->tt, selem);
+}
+
+static void ps_init_string(Parser *p, TypeId *array, const Operand *op) {
+  u64 units = type_array_length(&p->tt, op->type);
+  if (!type_is_complete(&p->tt, *array)) {
+    *array = type_array(&p->tt, type_base(&p->tt, *array), units, 0) |
+             TY_QUALS(*array);
+  }
+  // A string longer than the array is a warning in C
+}
+
+// Checks one scalar element against type t
+// conv_loc is where a conversion error goes: Clang puts a scalar
+// declaration's at its name
+static void ps_init_scalar_at(Parser *p, Operand *op, TypeId t, bool is_static, u32 conv_loc) {
+  if (op->kind == OK_ERROR) {
+    return;
+  }
+  ps_rvalue(p, op);
+  u32 expr_loc = op->loc;
+  op->loc = conv_loc;
+  if (!ps_convert(p, op, t, CV_INIT)) {
+    return;
+  }
+  if (is_static && (op->flags & OF_RUNTIME) && !(op->flags & OF_ANY)) {
+    ps_error(p, expr_loc, "initializer element is not a compile-time constant");
+  }
+}
+
+static void ps_init_scalar(Parser *p, Operand *op, TypeId t, bool is_static) {
+  ps_init_scalar_at(p, op, t, is_static, op->loc);
+}
+
+static void ps_init_braced(Parser *p, TypeId *type, bool is_static);
+
+// Moves the cursor to the designated subobject. Returns false on an error.
+static bool ps_designation(Parser *p, InitFrame *stack, u32 *depth,
+                           u32 base, bool is_static) {
+  (void)is_static;
+  // Back to the innermost explicit frame
+  *depth = base + 1;
+  bool first = true;
+  for (;;) {
+    if (!ps_is(p, TOK_DOT) && !ps_is(p, TOK_LBRACKET)) {
+      break;
+    }
+    InitFrame *f = &stack[*depth - 1];
+    if (!first) {
+      // Descend into the subobject the previous designator chose
+      TypeId sub = ps_init_sub(p, f);
+      if (!ps_is_aggregate(p, sub)) {
+        char b[200];
+        ps_error(p, p->tok.loc, "%s designator cannot initialize a non-%s type '%s'",
+                 ps_is(p, TOK_DOT) ? "field" : "array",
+                 ps_is(p, TOK_DOT) ? "struct/union" : "array",
+                 ps_type_str(p, sub, b, sizeof(b)));
+        return false;
+      }
+      if (*depth >= 64) {
+        return false;
+      }
+      stack[*depth] = (InitFrame){.type = sub, .count = ps_init_count(p, sub)};
+      (*depth)++;
+      f = &stack[*depth - 1];
+    }
+    first = false;
+    if (ps_is(p, TOK_DOT)) {
+      ps_advance(p);
+      if (!ps_is(p, TOK_IDENT)) {
+        ps_expected(p, "a field designator, such as '.field = 4'");
+        return false;
+      }
+      u32 name = p->tok.payload;
+      u32 nloc = p->tok.loc;
+      ps_advance(p);
+      if (!type_is_record(&p->tt, f->type)) {
+        char b[200];
+        ps_error(p, nloc, "field designator cannot initialize a non-struct, non-union type '%s'",
+                 ps_type_str(p, f->type, b, sizeof(b)));
+        return false;
+      }
+      // A member of an anonymous member is reached through it
+      const TagInfo *info = type_tag(&p->tt, f->type);
+      const Field *fs = type_fields(&p->tt);
+      bool found = false;
+      for (u32 k = 0; k < info->field_count && !found; k++) {
+        const Field *x = &fs[info->field_start + k];
+        if (x->name == name) {
+          f->index = k;
+          found = true;
+        } else if ((x->flags & FF_ANON) && type_is_record(&p->tt, x->type)) {
+          u32 off;
+          if (type_find_field(&p->tt, x->type, name, &off) != UINT32_MAX) {
+            f->index = k;
+            // Walk into the anonymous member
+            TypeId at = x->type;
+            for (;;) {
+              if (*depth >= 64) {
+                return false;
+              }
+              stack[*depth] = (InitFrame){.type = at, .count = ps_init_count(p, at)};
+              (*depth)++;
+              InitFrame *g = &stack[*depth - 1];
+              const TagInfo *gi = type_tag(&p->tt, at);
+              bool direct = false;
+              for (u32 j = 0; j < gi->field_count; j++) {
+                const Field *y = &fs[gi->field_start + j];
+                if (y->name == name) {
+                  g->index = j;
+                  direct = true;
+                  break;
+                }
+                if ((y->flags & FF_ANON) && type_is_record(&p->tt, y->type) &&
+                    type_find_field(&p->tt, y->type, name, &off) != UINT32_MAX) {
+                  g->index = j;
+                  at = y->type;
+                  break;
+                }
+              }
+              if (direct) {
+                break;
+              }
+            }
+            found = true;
+          }
+        }
+      }
+      if (!found) {
+        char b[200];
+        ps_error(p, nloc, "field designator '%.*s' does not refer to any field in type '%s'",
+                 PS_NAME(p, name), ps_type_str(p, f->type, b, sizeof(b)));
+        return false;
+      }
+    } else if (ps_is(p, TOK_LBRACKET)) {
+      u32 lb = p->tok.loc;
+      ps_advance(p);
+      Operand op;
+      u32 iloc = p->tok.loc;
+      ps_cond_expr(p, &op);
+      i64 lo = 0, hi = 0;
+      bool ok = op.kind != OK_ERROR;
+      if (ok) {
+        ps_rvalue(p, &op);
+        if (!ps_fold_int(p, &op, &lo)) {
+          ps_error(p, iloc, "expression is not an integer constant expression");
+          ok = false;
+        }
+      }
+      hi = lo;
+      if (ps_accept(p, TOK_ELLIPSIS)) {
+        Operand op2;
+        u32 iloc2 = p->tok.loc;
+        ps_cond_expr(p, &op2);
+        if (op2.kind != OK_ERROR) {
+          ps_rvalue(p, &op2);
+          if (!ps_fold_int(p, &op2, &hi)) {
+            ps_error(p, iloc2, "expression is not an integer constant expression");
+            ok = false;
+          }
+        }
+      }
+      ps_expect(p, TOK_RBRACKET);
+      u8 k = type_kind(&p->tt, f->type);
+      if (k != TY_ARRAY && k != TY_VECTOR) {
+        char b[200];
+        ps_error(p, lb, "array designator cannot initialize non-array type '%s'",
+                 ps_type_str(p, f->type, b, sizeof(b)));
+        return false;
+      }
+      if (ok && lo < 0) {
+        ps_error(p, iloc, "array designator value '%lld' is negative", (long long)lo);
+        return false;
+      }
+      if (ok && f->count != UINT64_MAX && (u64)hi >= f->count) {
+        ps_error(p, iloc, "array designator index (%lld) exceeds array bounds (%llu)",
+                 (long long)hi, (unsigned long long)f->count);
+        return false;
+      }
+      f->index = ok ? (u64)hi : f->index;
+      if (ok && (u64)hi + 1 > f->max) {
+        f->max = (u64)hi + 1;
+      }
+    } else {
+      break;
+    }
+  }
+  if (!ps_accept(p, TOK_ASSIGN)) {
+    // GNU's old [n] x form takes no =; Clang warns
+  }
+  return true;
+}
+
+// Pops frames that are full, moving their parents on
+static void ps_init_pop_full(Parser *p, InitFrame *stack, u32 *depth) {
+  while (*depth > 1) {
+    InitFrame *g = &stack[*depth - 1];
+    if (g->index < g->count) {
+      return;
+    }
+    (*depth)--;
+    InitFrame *f = &stack[*depth - 1];
+    f->index++;
+    if (f->index > f->max) {
+      f->max = f->index;
+    }
+    if (type_kind(&p->tt, f->type) == TY_UNION) {
+      f->index = f->count;
+    }
+  }
+}
+
+// One element of a list: an expression, already parsed if pre is set, or a
+// braced list
+static void ps_init_element(Parser *p, InitFrame *stack, u32 *depth,
+                            Operand *pre, bool is_static) {
+  InitFrame *f = &stack[*depth - 1];
+  while (f->index >= f->count && *depth > 1) {
+    (*depth)--;
+    f = &stack[*depth - 1];
+    f->index++;
+    if (f->index > f->max) {
+      f->max = f->index;
+    }
+  }
+  if (f->index >= f->count) {
+    // Excess elements: a warning; parse and drop
+    if (pre == NULL) {
+      if (ps_is(p, TOK_LBRACE)) {
+        TypeId tmp = T_INT;
+        ps_init_braced(p, &tmp, is_static);
+      } else {
+        Operand op;
+        ps_assign(p, &op);
+      }
+    }
+    return;
+  }
+  if (pre == NULL && ps_is(p, TOK_LBRACE)) {
+    TypeId sub = ps_init_sub(p, f);
+    ps_init_braced(p, &sub, is_static);
+  } else {
+    Operand op;
+    if (pre != NULL) {
+      op = *pre;
+    } else {
+      ps_assign(p, &op);
+    }
+    TypeId sub = ps_init_sub(p, f);
+    while (op.kind != OK_ERROR && ps_is_aggregate(p, sub) &&
+           !ps_string_fits(p, sub, &op) &&
+           !((type_is_record(&p->tt, sub) || type_kind(&p->tt, sub) == TY_VECTOR) &&
+             type_compatible(&p->tt, TY_UNQUAL(op.type), TY_UNQUAL(sub))) &&
+           *depth < 64) {
+      u64 count = ps_init_count(p, sub);
+      if (count == 0 || count == UINT64_MAX) {
+        break; // an empty struct, or a flexible array member
+      }
+      stack[*depth] = (InitFrame){.type = sub, .count = count};
+      (*depth)++;
+      f = &stack[*depth - 1];
+      sub = ps_init_sub(p, f);
+    }
+    if (ps_string_fits(p, sub, &op)) {
+    } else if (ps_is_aggregate(p, sub) && op.kind != OK_ERROR &&
+               !type_compatible(&p->tt, TY_UNQUAL(op.type), TY_UNQUAL(sub))) {
+      // A flexible array member or empty struct met by a scalar
+      char b1[200], b2[200];
+      ps_rvalue(p, &op);
+      ps_error(p, op.loc, "initializing '%s' with an expression of incompatible type '%s'",
+               ps_type_str(p, sub, b1, sizeof(b1)), ps_type_str(p, op.type, b2, sizeof(b2)));
+    } else {
+      ps_init_scalar(p, &op, sub, is_static);
+    }
+  }
+  f->index++;
+  if (f->index > f->max) {
+    f->max = f->index;
+  }
+  if (type_kind(&p->tt, f->type) == TY_UNION) {
+    f->index = f->count;
+  }
+  ps_init_pop_full(p, stack, depth);
+}
+
+static void ps_init_braced(Parser *p, TypeId *type, bool is_static) {
+  bool bad = false;
+  u32 lb = p->tok.loc;
+  ps_advance(p); // {
+  TypeId t = *type;
+  char b[200];
+  if (!ps_is_aggregate(p, t)) {
+    if (ps_is(p, TOK_RBRACE)) {
+      ps_advance(p); // {} for a scalar: C23, and a GNU extension
+      return;
+    }
+    if (ps_is(p, TOK_LBRACE)) {
+      ps_init_braced(p, type, is_static); // too many braces: a warning
+    } else {
+      Operand op;
+      ps_assign(p, &op);
+      if (type_is_complete(&p->tt, t)) {
+        ps_init_scalar(p, &op, t, is_static);
+      }
+    }
+    while (ps_accept(p, TOK_COMMA) && !ps_is(p, TOK_RBRACE)) {
+      // Excess elements in a scalar initializer: a warning
+      if (ps_is(p, TOK_LBRACE)) {
+        TypeId tmp = t;
+        ps_init_braced(p, &tmp, is_static);
+      } else {
+        Operand op;
+        ps_assign(p, &op);
+      }
+    }
+    if (!ps_accept(p, TOK_RBRACE)) {
+      ps_expected_after(p, "'}'");
+      ps_note(p, lb, "to match this '{'");
+      ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+      ps_accept(p, TOK_RBRACE);
+    }
+    return;
+  }
+  if (!type_is_complete(&p->tt, t) && type_kind(&p->tt, t) != TY_ARRAY) {
+    ps_error(p, lb, "variable has incomplete type '%s'", ps_type_str(p, t, b, sizeof(b)));
+    ps_skip_until(p, SKIP_RBRACE, true);
+    return;
+  }
+  InitFrame stack[64];
+  stack[0] = (InitFrame){.type = t, .count = ps_init_count(p, t), .brace = true};
+  u32 depth = 1;
+  // { "string" } for a char array
+  if (type_kind(&p->tt, t) == TY_ARRAY && ps_is(p, TOK_STRING)) {
+    Operand op;
+    ps_assign(p, &op);
+    if (ps_string_fits(p, t, &op) &&
+        (ps_is(p, TOK_RBRACE) ||
+         (ps_is(p, TOK_COMMA) && ps_peek(p, 1)->kind == TOK_RBRACE))) {
+      ps_init_string(p, type, &op);
+      ps_accept(p, TOK_COMMA);
+      ps_expect(p, TOK_RBRACE);
+      return;
+    }
+    u32 errors = p->pp->errors;
+    ps_init_element(p, stack, &depth, &op, is_static);
+    if (!ps_accept(p, TOK_COMMA)) {
+      bad = p->pp->errors != errors;
+      goto close;
+    }
+  }
+  for (;;) {
+    if (ps_is(p, TOK_RBRACE) || ps_is(p, PP_TOK_EOF)) {
+      break;
+    }
+    if (ps_is(p, TOK_IDENT) && ps_peek(p, 1)->kind == TOK_COLON &&
+        type_is_record(&p->tt, stack[0].type)) {
+      // GNU's old field: value form
+      PPToken name = p->tok;
+      ps_advance(p);
+      ps_advance(p);
+      depth = 1;
+      u32 off;
+      u32 fi = type_find_field(&p->tt, stack[0].type, name.payload, &off);
+      if (fi == UINT32_MAX) {
+        ps_error(p, name.loc, "field designator '%.*s' does not refer to any field in type '%s'",
+                 PS_NAME(p, name.payload), ps_type_str(p, stack[0].type, b, sizeof(b)));
+      } else {
+        stack[0].index = fi - type_tag(&p->tt, stack[0].type)->field_start;
+      }
+    } else if (ps_is(p, TOK_DOT) || ps_is(p, TOK_LBRACKET)) {
+      if (!ps_designation(p, stack, &depth, 0, is_static)) {
+        ps_skip_until(p, SKIP_RBRACE | SKIP_COMMA, false);
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+        continue;
+      }
+    }
+    u32 errors = p->pp->errors;
+    ps_init_element(p, stack, &depth, NULL, is_static);
+    if (!ps_accept(p, TOK_COMMA)) {
+      bad = p->pp->errors != errors;
+      break;
+    }
+  }
+close:
+  if (bad && !ps_is(p, TOK_RBRACE)) {
+    // After a bad element, Clang skips to the '}' without a word
+    ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+  }
+  if (!ps_accept(p, TOK_RBRACE)) {
+    ps_expected_after(p, "'}'");
+    ps_note(p, lb, "to match this '{'");
+    ps_skip_until(p, SKIP_RBRACE | SKIP_SEMI, false);
+    ps_accept(p, TOK_RBRACE);
+  }
+  if (type_kind(&p->tt, t) == TY_ARRAY && !type_is_complete(&p->tt, t)) {
+    *type = type_array(&p->tt, type_base(&p->tt, t), stack[0].max, 0) | TY_QUALS(t);
+  }
+}
+
+// Parses the initializer after =, for an object of type *type, which an
+// incomplete array's initializer completes. Returns whether *type is set.
+static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc) {
+  TypeId t = *type;
+  if (ps_is(p, TOK_LBRACE)) {
+    ps_init_braced(p, type, is_static);
+    return true;
+  }
+  Operand op;
+  ps_assign(p, &op);
+  if (op.kind == OK_ERROR) {
+    return false;
+  }
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ARRAY) {
+    if (ps_string_fits(p, t, &op)) {
+      ps_init_string(p, type, &op);
+      return true;
+    }
+    if (op.flags & OF_STRING) {
+      ps_error(p, op.loc, "initializing wide char array with non-wide string literal");
+      return false;
+    }
+    ps_error(p, op.loc, "array initializer must be an initializer list");
+    return false;
+  }
+  if (!type_is_complete(&p->tt, t)) {
+    return false;
+  }
+  // Clang reports the conversion at the declarator's name
+  ps_init_scalar_at(p, &op, t, is_static, loc);
+  p->init_const = op.kind == OK_CONST;
+  return true;
+}
+
+// --------------------------------------
+// Operands
+
+static void ps_op_error(Operand *op, u32 loc) {
+  memset(op, 0, sizeof(*op));
+  op->type = T_INT;
+  op->kind = OK_ERROR;
+  op->loc = loc;
+}
+
+static void ps_op_int(Operand *op, TypeId t, i64 v, bool ice, u32 loc) {
+  memset(op, 0, sizeof(*op));
+  op->type = t;
+  op->kind = OK_CONST;
+  op->flags = ice ? OF_ICE : 0;
+  op->v.i = v;
+  op->loc = loc;
+}
+
+static void ps_op_rval(Operand *op, TypeId t) {
+  op->type = t;
+  op->kind = OK_RVAL;
+  op->flags &= OF_ANY | OF_RUNTIME;
+  op->sym = 0;
+  op->v.i = 0;
+}
+
+// Wraps v to the width and signedness of integer type t
+static i64 ps_wrap(Parser *p, TypeId t, u64 v) {
+  u32 bits = type_int_bits(&p->tt, t);
+  if (type_int_kind(&p->tt, t) == TY_BOOL) {
+    return v != 0;
+  }
+  if (bits >= 64) {
+    return (i64)v;
+  }
+  u64 mask = ((u64)1 << bits) - 1;
+  v &= mask;
+  if (type_is_signed(&p->tt, t) && (v >> (bits - 1)) & 1) {
+    v |= ~mask;
+  }
+  return (i64)v;
+}
+
+static bool ps_is_float_type(Parser *p, TypeId t) {
+  return type_is_real_float(&p->tt, t);
+}
+
+static bool ps_fold_int(Parser *p, const Operand *op, i64 *out) {
+  if (op->kind == OK_CONST && type_is_integer(&p->tt, op->type)) {
+    *out = op->v.i;
+    return true;
+  }
+  if (op->kind == OK_CONST && ps_is_float_type(p, op->type)) {
+    return false;
+  }
+  if (op->kind == OK_ADDR && op->sym == 0) {
+    *out = op->v.i;
+    return true;
+  }
+  return false;
+}
+
+// Converts a constant's value to type to; the kind stays OK_CONST
+static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
+  TypeId from = op->type;
+  bool ff = ps_is_float_type(p, from), tf = ps_is_float_type(p, to);
+  if (type_kind(&p->tt, to) == TY_COMPLEX || type_kind(&p->tt, from) == TY_COMPLEX) {
+    op->kind = OK_RVAL;
+    op->flags &= (u8)~OF_ICE;
+  } else if (tf) {
+    double v = ff ? op->v.f
+               : type_is_signed(&p->tt, from) ? (double)op->v.i
+                                              : (double)op->v.u;
+    if (TY_UNQUAL(to) == T_FLOAT) {
+      v = (double)(float)v;
+    }
+    op->v.f = v;
+    op->flags &= (u8)~OF_ICE;
+  } else if (type_is_integer(&p->tt, to)) {
+    if (ff) {
+      double v = op->v.f;
+      if (type_int_kind(&p->tt, to) == TY_BOOL) {
+        op->v.i = v != 0;
+      } else if (v != v || v >= 18446744073709551616.0 || v <= -9223372036854775809.0) {
+        op->kind = OK_RVAL; // out of range: not a constant
+      } else if (v >= 9223372036854775808.0) {
+        op->v.i = ps_wrap(p, to, (u64)v);
+      } else {
+        op->v.i = ps_wrap(p, to, (u64)(i64)v);
+      }
+    } else {
+      op->v.i = ps_wrap(p, to, op->v.u);
+    }
+  } else if (type_is_pointer(&p->tt, to)) {
+    // An integer constant as a pointer: an absolute address
+    op->kind = OK_ADDR;
+    op->sym = 0;
+  }
+  op->type = TY_UNQUAL(to);
+}
+
+// Lvalue conversion and decay: what reading the operand gives
+static void ps_rvalue(Parser *p, Operand *op) {
+  if (op->kind == OK_ERROR) {
+    return;
+  }
+  TypeId t = op->type;
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ARRAY) {
+    TypeId pt = type_pointer(&p->tt, type_base(&p->tt, t));
+    bool known = op->kind == OK_LVAL && (op->flags & OF_ADDR_KNOWN);
+    op->kind = known ? OK_ADDR : OK_RVAL;
+    op->type = pt;
+    op->flags &= OF_ANY | OF_STRING | (known ? 0 : OF_RUNTIME);
+    if (!known) {
+      op->flags |= OF_RUNTIME;
+    }
+    return;
+  }
+  if (k == TY_FUNC) {
+    TypeId pt = type_pointer(&p->tt, t);
+    op->kind = (op->flags & OF_ADDR_KNOWN) ? OK_ADDR : OK_RVAL;
+    op->type = pt;
+    op->flags &= OF_ANY;
+    return;
+  }
+  if (op->kind == OK_LVAL) {
+    op->kind = OK_RVAL;
+    bool folds = op->decl != 0 && (ps_decl(p, op->decl)->flags & DF_CONST_INIT);
+    op->flags = (u16)((op->flags & OF_ANY) | (folds ? 0 : OF_RUNTIME));
+    op->sym = 0;
+  }
+  if (k == TY_ATOMIC) {
+    op->type = type_base(&p->tt, t);
+  }
+  op->type = TY_UNQUAL(op->type);
+}
+
+static bool ps_is_npc(Parser *p, const Operand *op) {
+  if (op->kind == OK_CONST && (op->flags & OF_ICE) &&
+      type_is_integer(&p->tt, op->type) && op->v.i == 0) {
+    return true;
+  }
+  return (op->flags & OF_NPC) != 0;
+}
+
+static const char *ps_cv_what(u32 ctx) {
+  switch (ctx) {
+  case CV_ASSIGN:
+    return "assigning to";
+  case CV_INIT:
+    return "initializing";
+  case CV_ARG:
+    return "passing to parameter of type";
+  case CV_RETURN:
+    return "returning from a function with result type";
+  default:
+    return "converting to";
+  }
+}
+
+static bool ps_is_transparent_union(Parser *p, TypeId t) {
+  return type_kind(&p->tt, t) == TY_UNION && (type_rec(&p->tt, t)->spare & 1);
+}
+
+// The implicit conversion of an assignment, initialization, argument or
+// return. op is an rvalue. Returns false after an error.
+static bool ps_convert(Parser *p, Operand *op, TypeId to, u32 ctx) {
+  if (op->kind == OK_ERROR) {
+    return false;
+  }
+  u32 loc = op->loc;
+  if (op->flags & OF_ANY) {
+    op->type = TY_UNQUAL(to);
+    return true;
+  }
+  TypeId from = TY_UNQUAL(op->type);
+  TypeId tu = TY_UNQUAL(to);
+  if (type_kind(&p->tt, tu) == TY_ATOMIC) {
+    tu = type_base(&p->tt, tu);
+  }
+  char b1[200], b2[200];
+  const char *what = ps_cv_what(ctx);
+  if (type_is_arith(&p->tt, tu) && type_is_arith(&p->tt, from)) {
+    if (op->kind == OK_CONST) {
+      ps_const_convert(p, op, tu);
+    } else if (op->kind == OK_ADDR) {
+      // An absolute address converted back to an integer
+      if (type_size(&p->tt, tu) < p->target->pointer_size) {
+        op->kind = OK_RVAL;
+      }
+      op->type = tu;
+    } else {
+      op->type = tu;
+    }
+    return true;
+  }
+  u8 tk = type_kind(&p->tt, tu), fk = type_kind(&p->tt, from);
+  if (tk == TY_BOOL || (tk == TY_ENUM && 0)) {
+  }
+  if (TY_UNQUAL(tu) == T_BOOL && (fk == TY_POINTER || fk == TY_NULLPTR)) {
+    op->kind = OK_RVAL;
+    op->type = T_BOOL;
+    return true;
+  }
+  if (tk == TY_POINTER) {
+    if (fk == TY_POINTER) {
+      TypeId tp = type_base(&p->tt, tu), fp = type_base(&p->tt, from);
+      u8 tpk = type_kind(&p->tt, tp), fpk = type_kind(&p->tt, fp);
+      if (TY_UNQUAL(tp) == T_VOID || TY_UNQUAL(fp) == T_VOID) {
+      } else if (type_compatible(&p->tt, TY_UNQUAL(tp), TY_UNQUAL(fp))) {
+      } else if (tpk == TY_FUNC && fpk == TY_FUNC) {
+        ps_error(p, loc, "incompatible function pointer types %s '%s' with an expression of type '%s'",
+                 what, ps_type_str(p, to, b1, sizeof(b1)),
+                 ps_type_str(p, from, b2, sizeof(b2)));
+        return false;
+      } else {
+        // Incompatible pointer types: a warning
+      }
+      op->type = tu;
+      if (op->kind == OK_CONST) {
+        op->kind = OK_RVAL;
+      }
+      return true;
+    }
+    if (fk == TY_NULLPTR) {
+      op->type = tu;
+      op->kind = OK_ADDR;
+      op->sym = 0;
+      op->v.i = 0;
+      return true;
+    }
+    if (type_is_integer(&p->tt, from)) {
+      if (ps_is_npc(p, op)) {
+        op->kind = OK_ADDR;
+        op->sym = 0;
+        op->v.i = 0;
+        op->type = tu;
+        op->flags |= OF_NPC;
+        return true;
+      }
+      ps_error(p, loc, "incompatible integer to pointer conversion %s '%s' with an expression of type '%s'",
+               what, ps_type_str(p, to, b1, sizeof(b1)),
+               ps_type_str(p, from, b2, sizeof(b2)));
+      return false;
+    }
+  }
+  if (type_is_integer(&p->tt, tu) && fk == TY_POINTER) {
+    ps_error(p, loc, "incompatible pointer to integer conversion %s '%s' with an expression of type '%s'",
+             what, ps_type_str(p, to, b1, sizeof(b1)),
+             ps_type_str(p, from, b2, sizeof(b2)));
+    return false;
+  }
+  if (tk == TY_NULLPTR && (fk == TY_NULLPTR || ps_is_npc(p, op))) {
+    op->type = tu;
+    return true;
+  }
+  if ((tk == TY_STRUCT || tk == TY_UNION || tk == TY_VECTOR) &&
+      type_compatible(&p->tt, tu, from)) {
+    op->type = tu;
+    return true;
+  }
+  if (tk == TY_VECTOR && fk == TY_VECTOR &&
+      type_size(&p->tt, tu) == type_size(&p->tt, from)) {
+    op->type = tu;
+    return true;
+  }
+  if (ctx == CV_ARG && ps_is_transparent_union(p, tu)) {
+    const TagInfo *info = type_tag(&p->tt, tu);
+    const Field *fs = type_fields(&p->tt);
+    for (u32 k = 0; k < info->field_count; k++) {
+      TypeId mt = TY_UNQUAL(fs[info->field_start + k].type);
+      if (type_compatible(&p->tt, mt, from) ||
+          (type_is_pointer(&p->tt, mt) && (type_is_pointer(&p->tt, from) || ps_is_npc(p, op)))) {
+        op->type = tu;
+        return true;
+      }
+    }
+  }
+  if (TY_UNQUAL(tu) == T_VOID) {
+    op->type = T_VOID;
+    return true;
+  }
+  const char *verb = ctx == CV_ASSIGN ? "assigning to"
+                     : ctx == CV_INIT ? "initializing"
+                     : ctx == CV_ARG  ? "passing"
+                                      : "returning";
+  if (ctx == CV_ARG) {
+    ps_error(p, loc, "passing '%s' to parameter of incompatible type '%s'",
+             ps_type_str(p, from, b2, sizeof(b2)), ps_type_str(p, to, b1, sizeof(b1)));
+  } else if (ctx == CV_RETURN) {
+    ps_error(p, loc, "returning '%s' from a function with incompatible result type '%s'",
+             ps_type_str(p, from, b2, sizeof(b2)), ps_type_str(p, to, b1, sizeof(b1)));
+  } else {
+    ps_error(p, loc, "%s '%s' with an expression of incompatible type '%s'", verb,
+             ps_type_str(p, to, b1, sizeof(b1)), ps_type_str(p, from, b2, sizeof(b2)));
+  }
+  return false;
+}
+
+// --------------------------------------
+// Builtin functions
+//
+// A builtin is declared the first time its name is used, from a signature
+// written as C. The type-generic ones, whose result depends on their
+// arguments, are marked and typed at the call.
+
+enum {
+  BI_NONE,
+  BI_GENERIC, // type-generic: the result is worked out at the call
+  BI_VA_START,
+  BI_CONSTANT_P,
+  BI_ANY,     // not modelled: arguments and result are not checked
+};
+
+typedef struct {
+  const char *name;
+  const char *sig; // "ret(args)" in C, or NULL for type-generic ones
+  u8 kind;
+} PsBuiltin;
+
+static const PsBuiltin PS_BUILTINS[] = {
+    {"__builtin_expect", "long(long,long)", 0},
+    {"__builtin_expect_with_probability", "long(long,long,double)", 0},
+    {"__builtin_unreachable", "void()", 0},
+    {"__builtin_trap", "void()", 0},
+    {"__builtin_debugtrap", "void()", 0},
+    {"__builtin_assume", "void(int)", 0},
+    {"__builtin_bswap16", "unsigned short(unsigned short)", 0},
+    {"__builtin_bswap32", "unsigned int(unsigned int)", 0},
+    {"__builtin_bswap64", "unsigned long long(unsigned long long)", 0},
+    {"__builtin_clz", "int(unsigned int)", 0},
+    {"__builtin_clzl", "int(unsigned long)", 0},
+    {"__builtin_clzll", "int(unsigned long long)", 0},
+    {"__builtin_clzs", "int(unsigned short)", 0},
+    {"__builtin_ctz", "int(unsigned int)", 0},
+    {"__builtin_ctzl", "int(unsigned long)", 0},
+    {"__builtin_ctzll", "int(unsigned long long)", 0},
+    {"__builtin_ctzs", "int(unsigned short)", 0},
+    {"__builtin_popcount", "int(unsigned int)", 0},
+    {"__builtin_popcountl", "int(unsigned long)", 0},
+    {"__builtin_popcountll", "int(unsigned long long)", 0},
+    {"__builtin_parity", "int(unsigned int)", 0},
+    {"__builtin_parityl", "int(unsigned long)", 0},
+    {"__builtin_parityll", "int(unsigned long long)", 0},
+    {"__builtin_ffs", "int(int)", 0},
+    {"__builtin_ffsl", "int(long)", 0},
+    {"__builtin_ffsll", "int(long long)", 0},
+    {"__builtin_clrsb", "int(int)", 0},
+    {"__builtin_abs", "int(int)", 0},
+    {"__builtin_labs", "long(long)", 0},
+    {"__builtin_llabs", "long long(long long)", 0},
+    {"__builtin_memcpy", "void*(void*,const void*,size_t)", 0},
+    {"__builtin_memmove", "void*(void*,const void*,size_t)", 0},
+    {"__builtin_memset", "void*(void*,int,size_t)", 0},
+    {"__builtin_memcmp", "int(const void*,const void*,size_t)", 0},
+    {"__builtin_memchr", "void*(const void*,int,size_t)", 0},
+    {"__builtin_bzero", "void(void*,size_t)", 0},
+    {"__builtin_strlen", "size_t(const char*)", 0},
+    {"__builtin_strcpy", "char*(char*,const char*)", 0},
+    {"__builtin_strncpy", "char*(char*,const char*,size_t)", 0},
+    {"__builtin_strcmp", "int(const char*,const char*)", 0},
+    {"__builtin_strncmp", "int(const char*,const char*,size_t)", 0},
+    {"__builtin_strcat", "char*(char*,const char*)", 0},
+    {"__builtin_strncat", "char*(char*,const char*,size_t)", 0},
+    {"__builtin_strchr", "char*(const char*,int)", 0},
+    {"__builtin_strrchr", "char*(const char*,int)", 0},
+    {"__builtin_strstr", "char*(const char*,const char*)", 0},
+    {"__builtin_strdup", "char*(const char*)", 0},
+    {"__builtin_strndup", "char*(const char*,size_t)", 0},
+    {"__builtin_malloc", "void*(size_t)", 0},
+    {"__builtin_calloc", "void*(size_t,size_t)", 0},
+    {"__builtin_realloc", "void*(void*,size_t)", 0},
+    {"__builtin_free", "void(void*)", 0},
+    {"__builtin_abort", "void()", 0},
+    {"__builtin_printf", "int(const char*,...)", 0},
+    {"__builtin_sprintf", "int(char*,const char*,...)", 0},
+    {"__builtin_snprintf", "int(char*,size_t,const char*,...)", 0},
+    {"__builtin_vsnprintf", "int(char*,size_t,const char*,va_list)", 0},
+    {"__builtin_vsprintf", "int(char*,const char*,va_list)", 0},
+    {"__builtin___memcpy_chk", "void*(void*,const void*,size_t,size_t)", 0},
+    {"__builtin___memmove_chk", "void*(void*,const void*,size_t,size_t)", 0},
+    {"__builtin___memset_chk", "void*(void*,int,size_t,size_t)", 0},
+    {"__builtin___memccpy_chk", "void*(void*,const void*,int,size_t,size_t)", 0},
+    {"__builtin___strcpy_chk", "char*(char*,const char*,size_t)", 0},
+    {"__builtin___stpcpy_chk", "char*(char*,const char*,size_t)", 0},
+    {"__builtin___strcat_chk", "char*(char*,const char*,size_t)", 0},
+    {"__builtin___strncpy_chk", "char*(char*,const char*,size_t,size_t)", 0},
+    {"__builtin___stpncpy_chk", "char*(char*,const char*,size_t,size_t)", 0},
+    {"__builtin___strncat_chk", "char*(char*,const char*,size_t,size_t)", 0},
+    {"__builtin___strlcpy_chk", "size_t(char*,const char*,size_t,size_t)", 0},
+    {"__builtin___strlcat_chk", "size_t(char*,const char*,size_t,size_t)", 0},
+    {"__builtin___sprintf_chk", "int(char*,int,size_t,const char*,...)", 0},
+    {"__builtin___snprintf_chk", "int(char*,size_t,int,size_t,const char*,...)", 0},
+    {"__builtin___vsprintf_chk", "int(char*,int,size_t,const char*,va_list)", 0},
+    {"__builtin___vsnprintf_chk", "int(char*,size_t,int,size_t,const char*,va_list)", 0},
+    {"__builtin_object_size", "size_t(const void*,int)", 0},
+    {"__builtin_dynamic_object_size", "size_t(const void*,int)", 0},
+    {"__builtin_alloca", "void*(size_t)", 0},
+    {"__builtin_alloca_with_align", "void*(size_t,size_t)", 0},
+    {"__builtin_frame_address", "void*(unsigned int)", 0},
+    {"__builtin_return_address", "void*(unsigned int)", 0},
+    {"__builtin_extract_return_addr", "void*(void*)", 0},
+    {"__builtin_huge_val", "double()", 0},
+    {"__builtin_huge_valf", "float()", 0},
+    {"__builtin_huge_vall", "long double()", 0},
+    {"__builtin_inf", "double()", 0},
+    {"__builtin_inff", "float()", 0},
+    {"__builtin_infl", "long double()", 0},
+    {"__builtin_nan", "double(const char*)", 0},
+    {"__builtin_nanf", "float(const char*)", 0},
+    {"__builtin_nanl", "long double(const char*)", 0},
+    {"__builtin_nans", "double(const char*)", 0},
+    {"__builtin_nansf", "float(const char*)", 0},
+    {"__builtin_fabs", "double(double)", 0},
+    {"__builtin_fabsf", "float(float)", 0},
+    {"__builtin_fabsl", "long double(long double)", 0},
+    {"__builtin_copysign", "double(double,double)", 0},
+    {"__builtin_copysignf", "float(float,float)", 0},
+    {"__builtin_copysignl", "long double(long double,long double)", 0},
+    {"__builtin_sqrt", "double(double)", 0},
+    {"__builtin_sqrtf", "float(float)", 0},
+    {"__builtin_floor", "double(double)", 0},
+    {"__builtin_ceil", "double(double)", 0},
+    {"__builtin_va_start", "void(va_list,...)", BI_VA_START},
+    {"__builtin_va_end", "void(va_list)", 0},
+    {"__builtin_va_copy", "void(va_list,va_list)", 0},
+    {"__builtin_c23_va_start", "void(va_list,...)", BI_VA_START},
+    {"__builtin_prefetch", "void(const void*,...)", 0},
+    {"__builtin_constant_p", NULL, BI_CONSTANT_P},
+    {"__builtin_classify_type", "int(...)", 0},
+    {"__builtin_isnan", "int(...)", 0},
+    {"__builtin_isinf", "int(...)", 0},
+    {"__builtin_isfinite", "int(...)", 0},
+    {"__builtin_isnormal", "int(...)", 0},
+    {"__builtin_isinf_sign", "int(...)", 0},
+    {"__builtin_signbit", "int(...)", 0},
+    {"__builtin_fpclassify", "int(int,int,int,int,int,...)", 0},
+    {"__builtin_isgreater", "int(...)", 0},
+    {"__builtin_isgreaterequal", "int(...)", 0},
+    {"__builtin_isless", "int(...)", 0},
+    {"__builtin_islessequal", "int(...)", 0},
+    {"__builtin_islessgreater", "int(...)", 0},
+    {"__builtin_isunordered", "int(...)", 0},
+    {"__builtin_assume_aligned", "void*(const void*,size_t,...)", 0},
+    {"__builtin_readcyclecounter", "unsigned long long()", 0},
+    {"__builtin_sadd_overflow", "_Bool(int,int,int*)", 0},
+    {"__builtin_saddl_overflow", "_Bool(long,long,long*)", 0},
+    {"__builtin_saddll_overflow", "_Bool(long long,long long,long long*)", 0},
+    {"__builtin_uadd_overflow", "_Bool(unsigned int,unsigned int,unsigned int*)", 0},
+    {"__builtin_uaddl_overflow", "_Bool(unsigned long,unsigned long,unsigned long*)", 0},
+    {"__builtin_uaddll_overflow", "_Bool(unsigned long long,unsigned long long,unsigned long long*)", 0},
+    {"__builtin_ssub_overflow", "_Bool(int,int,int*)", 0},
+    {"__builtin_ssubl_overflow", "_Bool(long,long,long*)", 0},
+    {"__builtin_ssubll_overflow", "_Bool(long long,long long,long long*)", 0},
+    {"__builtin_usub_overflow", "_Bool(unsigned int,unsigned int,unsigned int*)", 0},
+    {"__builtin_usubl_overflow", "_Bool(unsigned long,unsigned long,unsigned long*)", 0},
+    {"__builtin_usubll_overflow", "_Bool(unsigned long long,unsigned long long,unsigned long long*)", 0},
+    {"__builtin_smul_overflow", "_Bool(int,int,int*)", 0},
+    {"__builtin_smull_overflow", "_Bool(long,long,long*)", 0},
+    {"__builtin_smulll_overflow", "_Bool(long long,long long,long long*)", 0},
+    {"__builtin_umul_overflow", "_Bool(unsigned int,unsigned int,unsigned int*)", 0},
+    {"__builtin_umull_overflow", "_Bool(unsigned long,unsigned long,unsigned long*)", 0},
+    {"__builtin_umulll_overflow", "_Bool(unsigned long long,unsigned long long,unsigned long long*)", 0},
+};
+
+#define PS_BUILTIN_COUNT (sizeof(PS_BUILTINS) / sizeof(PS_BUILTINS[0]))
+
+// A tiny parser of the C in builtin signatures
+static TypeId ps_sig_type(Parser *p, const char **s) {
+  TypeId t = T_INT;
+  bool u = false, any = false;
+  u32 longs = 0;
+  TypeId q = 0;
+  for (;;) {
+    while (**s == ' ') {
+      (*s)++;
+    }
+    const char *w = *s;
+    u32 n = 0;
+    while ((w[n] >= 'a' && w[n] <= 'z') || w[n] == '_' || (w[n] >= 'A' && w[n] <= 'Z')) {
+      n++;
+    }
+    if (n == 0) {
+      break;
+    }
+#define W(x) (n == sizeof(x) - 1 && memcmp(w, x, n) == 0)
+    if (W("const")) {
+      q |= TQ_CONST;
+    } else if (W("unsigned")) {
+      u = true;
+      any = true;
+    } else if (W("long")) {
+      longs++;
+      any = true;
+    } else if (W("int")) {
+      any = true;
+    } else if (W("short")) {
+      t = T_SHORT;
+      any = true;
+    } else if (W("char")) {
+      t = T_CHAR;
+      any = true;
+    } else if (W("void")) {
+      t = T_VOID;
+    } else if (W("double")) {
+      t = longs ? T_LDOUBLE : T_DOUBLE;
+      longs = 0;
+    } else if (W("float")) {
+      t = T_FLOAT;
+    } else if (W("_Bool")) {
+      t = T_BOOL;
+    } else if (W("size_t")) {
+      t = p->target->size_type;
+    } else if (W("va_list")) {
+      t = type_pointer(&p->tt, T_CHAR);
+    }
+#undef W
+    *s += n;
+  }
+  if (any) {
+    if (t == T_CHAR) {
+      t = u ? T_UCHAR : T_CHAR;
+    } else if (t == T_SHORT) {
+      t = u ? T_USHORT : T_SHORT;
+    } else {
+      t = longs >= 2 ? (u ? T_ULLONG : T_LLONG)
+          : longs == 1 ? (u ? T_ULONG : T_LONG)
+                       : (u ? T_UINT : T_INT);
+    }
+  }
+  t |= q;
+  for (;;) {
+    while (**s == ' ') {
+      (*s)++;
+    }
+    if (**s != '*') {
+      break;
+    }
+    (*s)++;
+    t = type_pointer(&p->tt, t);
+  }
+  return t;
+}
+
+static TypeId ps_sig(Parser *p, const char *sig) {
+  const char *s = sig;
+  TypeId ret = ps_sig_type(p, &s);
+  if (*s == '(') {
+    s++;
+  }
+  TypeId params[16];
+  u32 n = 0;
+  bool variadic = false;
+  while (*s && *s != ')') {
+    if (s[0] == '.' && s[1] == '.' && s[2] == '.') {
+      variadic = true;
+      s += 3;
+      continue;
+    }
+    if (*s == ',') {
+      s++;
+      continue;
+    }
+    TypeId t = ps_sig_type(p, &s);
+    if (n < 16) {
+      params[n++] = t;
+    }
+  }
+  return type_func(&p->tt, ret, params, n, true, variadic);
+}
+
+static bool ps_has_prefix(const u8 *s, u32 len, const char *pre) {
+  u32 n = (u32)strlen(pre);
+  return len >= n && memcmp(s, pre, n) == 0;
+}
+
+// Declares the builtin named name at file scope, if it is one
+// The C library functions Clang knows: calling one undeclared declares it
+// with this type, at file scope
+static const PsBuiltin PS_LIBFUNCS[] = {
+    {"abort", "void()", 0},
+    {"calloc", "void *(unsigned long,unsigned long)", 0},
+    {"exit", "void(int)", 0},
+    {"_Exit", "void(int)", 0},
+    {"malloc", "void *(unsigned long)", 0},
+    {"realloc", "void *(void *,unsigned long)", 0},
+    {"free", "void(void *)", 0},
+    {"strtod", "double(const char *,char **)", 0},
+    {"strtof", "float(const char *,char **)", 0},
+    {"strtold", "long double(const char *,char **)", 0},
+    {"strtol", "long(const char *,char **,int)", 0},
+    {"strtoll", "long long(const char *,char **,int)", 0},
+    {"strtoul", "unsigned long(const char *,char **,int)", 0},
+    {"strtoull", "unsigned long long(const char *,char **,int)", 0},
+    {"abs", "int(int)", 0},
+    {"labs", "long(long)", 0},
+    {"llabs", "long long(long long)", 0},
+    {"alloca", "void *(unsigned long)", 0},
+    {"memcpy", "void *(void *,const void *,unsigned long)", 0},
+    {"memcmp", "int(const void *,const void *,unsigned long)", 0},
+    {"memmove", "void *(void *,const void *,unsigned long)", 0},
+    {"memset", "void *(void *,int,unsigned long)", 0},
+    {"memchr", "void *(const void *,int,unsigned long)", 0},
+    {"strcpy", "char *(char *,const char *)", 0},
+    {"strncpy", "char *(char *,const char *,unsigned long)", 0},
+    {"strcmp", "int(const char *,const char *)", 0},
+    {"strncmp", "int(const char *,const char *,unsigned long)", 0},
+    {"strcat", "char *(char *,const char *)", 0},
+    {"strncat", "char *(char *,const char *,unsigned long)", 0},
+    {"strxfrm", "unsigned long(char *,const char *,unsigned long)", 0},
+    {"strchr", "char *(const char *,int)", 0},
+    {"strcspn", "unsigned long(const char *,const char *)", 0},
+    {"strpbrk", "char *(const char *,const char *)", 0},
+    {"strrchr", "char *(const char *,int)", 0},
+    {"strspn", "unsigned long(const char *,const char *)", 0},
+    {"strstr", "char *(const char *,const char *)", 0},
+    {"strtok", "char *(char *,const char *)", 0},
+    {"strerror", "char *(int)", 0},
+    {"strlen", "unsigned long(const char *)", 0},
+    {"strdup", "char *(const char *)", 0},
+    {"strndup", "char *(const char *,unsigned long)", 0},
+    {"bzero", "void(void *,unsigned long)", 0},
+    {"bcmp", "int(const void *,const void *,unsigned long)", 0},
+    {"bcopy", "void(const void *,void *,unsigned long)", 0},
+    {"index", "char *(const char *,int)", 0},
+    {"rindex", "char *(const char *,int)", 0},
+    {"stpcpy", "char *(char *,const char *)", 0},
+    {"stpncpy", "char *(char *,const char *,unsigned long)", 0},
+    {"strcasecmp", "int(const char *,const char *)", 0},
+    {"strncasecmp", "int(const char *,const char *,unsigned long)", 0},
+    {"strlcpy", "unsigned long(char *,const char *,unsigned long)", 0},
+    {"strlcat", "unsigned long(char *,const char *,unsigned long)", 0},
+    {"printf", "int(const char *,...)", 0},
+    {"snprintf", "int(char *restrict,unsigned long,const char *restrict,...)", 0},
+    {"sprintf", "int(char *restrict,const char *restrict,...)", 0},
+    {"vprintf", "int(const char *restrict,va_list)", 0},
+    {"vsnprintf", "int(char *restrict,unsigned long,const char *restrict,va_list)", 0},
+    {"vsprintf", "int(char *restrict,const char *restrict,va_list)", 0},
+    {"scanf", "int(const char *restrict,...)", 0},
+    {"sscanf", "int(const char *restrict,const char *restrict,...)", 0},
+    {"vscanf", "int(const char *restrict,va_list)", 0},
+    {"vsscanf", "int(const char *restrict,const char *restrict,va_list)", 0},
+    {"isalnum", "int(int)", 0},
+    {"isalpha", "int(int)", 0},
+    {"isblank", "int(int)", 0},
+    {"iscntrl", "int(int)", 0},
+    {"isdigit", "int(int)", 0},
+    {"isgraph", "int(int)", 0},
+    {"islower", "int(int)", 0},
+    {"isprint", "int(int)", 0},
+    {"ispunct", "int(int)", 0},
+    {"isspace", "int(int)", 0},
+    {"isupper", "int(int)", 0},
+    {"isxdigit", "int(int)", 0},
+    {"tolower", "int(int)", 0},
+    {"toupper", "int(int)", 0},
+    {"vfork", "int()", 0},
+    {"_exit", "void(int)", 0},
+    {"sqrt", "double(double)", 0},
+    {"sqrtf", "float(float)", 0},
+    {"sqrtl", "long double(long double)", 0},
+    {"sin", "double(double)", 0},
+    {"sinf", "float(float)", 0},
+    {"sinl", "long double(long double)", 0},
+    {"cos", "double(double)", 0},
+    {"cosf", "float(float)", 0},
+    {"cosl", "long double(long double)", 0},
+    {"tan", "double(double)", 0},
+    {"tanf", "float(float)", 0},
+    {"tanl", "long double(long double)", 0},
+    {"pow", "double(double,double)", 0},
+    {"powf", "float(float,float)", 0},
+    {"powl", "long double(long double,long double)", 0},
+    {"fabs", "double(double)", 0},
+    {"fabsf", "float(float)", 0},
+    {"fabsl", "long double(long double)", 0},
+    {"floor", "double(double)", 0},
+    {"floorf", "float(float)", 0},
+    {"floorl", "long double(long double)", 0},
+    {"ceil", "double(double)", 0},
+    {"ceilf", "float(float)", 0},
+    {"ceill", "long double(long double)", 0},
+    {"round", "double(double)", 0},
+    {"roundf", "float(float)", 0},
+    {"roundl", "long double(long double)", 0},
+    {"trunc", "double(double)", 0},
+    {"truncf", "float(float)", 0},
+    {"truncl", "long double(long double)", 0},
+    {"fmod", "double(double,double)", 0},
+    {"fmodf", "float(float,float)", 0},
+    {"fmodl", "long double(long double,long double)", 0},
+    {"exp", "double(double)", 0},
+    {"expf", "float(float)", 0},
+    {"expl", "long double(long double)", 0},
+    {"exp2", "double(double)", 0},
+    {"exp2f", "float(float)", 0},
+    {"exp2l", "long double(long double)", 0},
+    {"log", "double(double)", 0},
+    {"logf", "float(float)", 0},
+    {"logl", "long double(long double)", 0},
+    {"log2", "double(double)", 0},
+    {"log2f", "float(float)", 0},
+    {"log2l", "long double(long double)", 0},
+    {"log10", "double(double)", 0},
+    {"log10f", "float(float)", 0},
+    {"log10l", "long double(long double)", 0},
+    {"atan", "double(double)", 0},
+    {"atanf", "float(float)", 0},
+    {"atanl", "long double(long double)", 0},
+    {"atan2", "double(double,double)", 0},
+    {"atan2f", "float(float,float)", 0},
+    {"atan2l", "long double(long double,long double)", 0},
+    {"asin", "double(double)", 0},
+    {"asinf", "float(float)", 0},
+    {"asinl", "long double(long double)", 0},
+    {"acos", "double(double)", 0},
+    {"acosf", "float(float)", 0},
+    {"acosl", "long double(long double)", 0},
+    {"sinh", "double(double)", 0},
+    {"cosh", "double(double)", 0},
+    {"tanh", "double(double)", 0},
+    {"asinh", "double(double)", 0},
+    {"acosh", "double(double)", 0},
+    {"atanh", "double(double)", 0},
+    {"fmin", "double(double,double)", 0},
+    {"fminf", "float(float,float)", 0},
+    {"fminl", "long double(long double,long double)", 0},
+    {"fmax", "double(double,double)", 0},
+    {"fmaxf", "float(float,float)", 0},
+    {"fmaxl", "long double(long double,long double)", 0},
+    {"copysign", "double(double,double)", 0},
+    {"copysignf", "float(float,float)", 0},
+    {"copysignl", "long double(long double,long double)", 0},
+    {"frexp", "double(double,int *)", 0},
+    {"frexpf", "float(float,int *)", 0},
+    {"frexpl", "long double(long double,int *)", 0},
+    {"ldexp", "double(double,int)", 0},
+    {"ldexpf", "float(float,int)", 0},
+    {"ldexpl", "long double(long double,int)", 0},
+    {"modf", "double(double,double *)", 0},
+    {"modff", "float(float,float *)", 0},
+    {"modfl", "long double(long double,long double *)", 0},
+    {"cbrt", "double(double)", 0},
+    {"cbrtf", "float(float)", 0},
+    {"cbrtl", "long double(long double)", 0},
+    {"hypot", "double(double,double)", 0},
+    {"hypotf", "float(float,float)", 0},
+    {"hypotl", "long double(long double,long double)", 0},
+    {"lround", "long(double)", 0},
+    {"lroundf", "long(float)", 0},
+    {"lroundl", "long(long double)", 0},
+    {"llround", "long long(double)", 0},
+    {"llroundf", "long long(float)", 0},
+    {"llroundl", "long long(long double)", 0},
+    {"lrint", "long(double)", 0},
+    {"lrintf", "long(float)", 0},
+    {"lrintl", "long(long double)", 0},
+    {"llrint", "long long(double)", 0},
+    {"rint", "double(double)", 0},
+    {"rintf", "float(float)", 0},
+    {"rintl", "long double(long double)", 0},
+    {"nearbyint", "double(double)", 0},
+    {"nearbyintf", "float(float)", 0},
+    {"nearbyintl", "long double(long double)", 0},
+    {"fma", "double(double,double,double)", 0},
+    {"fmaf", "float(float,float,float)", 0},
+    {"fmal", "long double(long double,long double,long double)", 0},
+    {"expm1", "double(double)", 0},
+    {"expm1f", "float(float)", 0},
+    {"expm1l", "long double(long double)", 0},
+    {"log1p", "double(double)", 0},
+    {"log1pf", "float(float)", 0},
+    {"log1pl", "long double(long double)", 0},
+    {"erf", "double(double)", 0},
+    {"erff", "float(float)", 0},
+    {"erfl", "long double(long double)", 0},
+    {"erfc", "double(double)", 0},
+    {"erfcf", "float(float)", 0},
+    {"erfcl", "long double(long double)", 0},
+    {"tgamma", "double(double)", 0},
+    {"tgammaf", "float(float)", 0},
+    {"lgamma", "double(double)", 0},
+    {"lgammaf", "float(float)", 0},
+    {"ilogb", "int(double)", 0},
+    {"logb", "double(double)", 0},
+    {"nextafter", "double(double,double)", 0},
+    {"nextafterf", "float(float,float)", 0},
+    {"remainder", "double(double,double)", 0},
+    {"remainderf", "float(float,float)", 0},
+    {"remquo", "double(double,double,int *)", 0},
+    {"scalbn", "double(double,int)", 0},
+    {"scalbnf", "float(float,int)", 0},
+    {"scalbln", "double(double,long)", 0},
+    {"fdim", "double(double,double)", 0},
+    {"fdimf", "float(float,float)", 0},
+    {"nan", "double(const char *)", 0},
+    {"nanf", "float(const char *)", 0},
+    {"nanl", "long double(const char *)", 0},
+    {"wcslen", "unsigned long(const int *)", 0},
+    {"wcschr", "int *(const int *,int)", 0},
+    {"wcscmp", "int(const int *,const int *)", 0},
+    {"wcsncmp", "int(const int *,const int *,unsigned long)", 0},
+    {"wmemchr", "int *(const int *,int,unsigned long)", 0},
+    {"wmemcmp", "int(const int *,const int *,unsigned long)", 0},
+    {"wmemcpy", "int *(int *,const int *,unsigned long)", 0},
+    {"wmemmove", "int *(int *,const int *,unsigned long)", 0},
+    {"memccpy", "void *(void *,const void *,int,unsigned long)", 0},
+    {"mempcpy", "void *(void *,const void *,unsigned long)", 0},
+};
+
+static const u32 PS_LIBFUNC_COUNT = LEX_COUNT(PS_LIBFUNCS);
+
+// The library function name is, or NULL
+static const PsBuiltin *ps_libfunc(Parser *p, u32 name) {
+  const u8 *s = ident_name(p->idents, name);
+  u32 len = StrLen(s);
+  for (u32 k = 0; k < PS_LIBFUNC_COUNT; k++) {
+    const char *n = PS_LIBFUNCS[k].name;
+    if (strlen(n) == len && memcmp(n, s, len) == 0) {
+      return &PS_LIBFUNCS[k];
+    }
+  }
+  return NULL;
+}
+
+// Whether name is a builtin of a target other than arm64, which Clang does
+// not know when compiling for arm64
+static bool ps_foreign_builtin(Parser *p, u32 name) {
+  static const char *const targets[] = {
+      "__builtin_ia32_",  "__builtin_ve_",     "__builtin_lasx_",   "__builtin_lsx_",
+      "__builtin_msa_",   "__builtin_amdgcn_", "__builtin_altivec_", "__builtin_s390_",
+      "__builtin_ppc_",   "__builtin_mips_",   "__builtin_wasm_",   "__builtin_vsx_",
+      "__builtin_mma_",   "__builtin_riscv_",  "__builtin_hlsl_",   "__builtin_loongarch_",
+      "__builtin_spirv_", "__builtin_ptx_",    "__builtin_r600_",   "__builtin_bpf_",
+      "__builtin_nvvm_",  "__builtin_hexagon_", "__builtin_xcore_",
+  };
+  const u8 *s = ident_name(p->idents, name);
+  u32 len = StrLen(s);
+  if (!ps_has_prefix(s, len, "__builtin_")) {
+    return false;
+  }
+  for (u32 i = 0; i < LEX_COUNT(targets); i++) {
+    if (ps_has_prefix(s, len, targets[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Whether t is not the type of the builtin function name
+static bool ps_builtin_conflicts(Parser *p, u32 name, TypeId t) {
+  const u8 *s = ident_name(p->idents, name);
+  u32 len = StrLen(s);
+  if (!ps_has_prefix(s, len, "__builtin_")) {
+    return false;
+  }
+  for (u32 k = 0; k < PS_BUILTIN_COUNT; k++) {
+    if (strlen(PS_BUILTINS[k].name) == len && memcmp(PS_BUILTINS[k].name, s, len) == 0) {
+      return PS_BUILTINS[k].sig != NULL &&
+             !type_compatible(&p->tt, ps_sig(p, PS_BUILTINS[k].sig), t);
+    }
+  }
+  return false;
+}
+
+static u32 ps_builtin_decl(Parser *p, u32 name) {
+  const u8 *s = ident_name(p->idents, name);
+  u32 len = StrLen(s);
+  if (!ps_has_prefix(s, len, "__builtin_") && !ps_has_prefix(s, len, "__sync_") &&
+      !ps_has_prefix(s, len, "__atomic_") && !ps_has_prefix(s, len, "__c11_atomic_") &&
+      !ps_has_prefix(s, len, "__arm_")) {
+    return 0;
+  }
+  u32 index = 0;
+  for (u32 k = 0; k < PS_BUILTIN_COUNT; k++) {
+    if (strlen(PS_BUILTINS[k].name) == len && memcmp(PS_BUILTINS[k].name, s, len) == 0) {
+      index = k + 1;
+      break;
+    }
+  }
+  TypeId t;
+  if (index != 0 && PS_BUILTINS[index - 1].sig != NULL) {
+    t = ps_sig(p, PS_BUILTINS[index - 1].sig);
+  } else {
+    t = type_func(&p->tt, T_INT, NULL, 0, false, false);
+  }
+  Decl d = {.name = name,
+            .type = t,
+            .kind = DK_FUNC,
+            .flags = DF_BUILTIN,
+            .linkage = LINK_EXTERNAL,
+            .depth = 0,
+            .builtin = index != 0 ? index : UINT32_MAX};
+  u32 di = ps_new_decl(p, d);
+  // Bound at file scope, under whatever blocks are open: no undo entry, so
+  // leaving a block keeps it; ps_unit_end clears it
+  if (p->ord[name] == 0) {
+    p->ord[name] = di;
+    BufAppend(&p->builtin_names, &name, sizeof(name));
+  }
+  return di;
+}
+
+// The result type of a type-generic atomic or sync builtin
+static TypeId ps_generic_result(Parser *p, const u8 *name, u32 len,
+                                const Operand *args, u32 n) {
+  char buf[64];
+  u32 m = len < 63 ? len : 63;
+  memcpy(buf, name, m);
+  buf[m] = 0;
+  if (strstr(buf, "compare_exchange") || strstr(buf, "bool_compare") ||
+      strstr(buf, "test_and_set") || strstr(buf, "lock_free") ||
+      strstr(buf, "_overflow")) {
+    return T_BOOL;
+  }
+  if (strstr(buf, "store") || strstr(buf, "clear") || strstr(buf, "fence") ||
+      strstr(buf, "release") || strstr(buf, "synchronize") ||
+      strstr(buf, "c11_atomic_init")) {
+    return T_VOID;
+  }
+  if ((strcmp(buf, "__atomic_load") == 0 || strcmp(buf, "__atomic_exchange") == 0)) {
+    return T_VOID;
+  }
+  if (n > 0 && type_is_pointer(&p->tt, args[0].type)) {
+    TypeId t = TY_UNQUAL(type_base(&p->tt, args[0].type));
+    if (type_kind(&p->tt, t) == TY_ATOMIC) {
+      t = type_base(&p->tt, t);
+    }
+    return TY_UNQUAL(t);
+  }
+  return T_INT;
+}
+
+// --------------------------------------
+// Primary expressions
+
+static void ps_unary(Parser *p, Operand *op);
+static void ps_cast(Parser *p, Operand *op);
+static void ps_binary(Parser *p, Operand *op, int min_prec);
+
+static void ps_number(Parser *p, Operand *op) {
+  u32 len;
+  const u8 *sp = pp_spelling(p->pp, &p->tok, &len);
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  LitNumber num;
+  lit_number(sp, len, &p->scratch, &num);
+  if (num.status.error != LIT_OK) {
+    u32 at = loc + (p->prev.expansion == 0 ? num.status.error_at : 0);
+    switch (num.status.error) {
+    case LIT_ERR_DIGIT:
+      ps_error(p, at, "invalid digit in constant");
+      break;
+    case LIT_ERR_SUFFIX:
+      ps_error(p, at, "invalid suffix on constant");
+      break;
+    case LIT_ERR_EXPONENT:
+      ps_error(p, at, "exponent has no digits");
+      break;
+    default:
+      ps_error(p, loc, "invalid numeric constant");
+      break;
+    }
+    ps_op_error(op, loc);
+    return;
+  }
+  bool imag = (num.suffix & LIT_SUFFIX_IMAG) != 0;
+  if (num.kind == LIT_FLOAT) {
+    TypeId t = (num.suffix & LIT_SUFFIX_F) ? T_FLOAT
+               : (num.suffix & LIT_SUFFIX_L) ? T_LDOUBLE
+               : (num.suffix & LIT_SUFFIX_F16) ? T_FLOAT16
+                                              : T_DOUBLE;
+    memset(op, 0, sizeof(*op));
+    op->type = t;
+    op->kind = OK_CONST;
+    op->v.f = num.fvalue;
+    op->loc = loc;
+    if (imag) {
+      op->type = type_complex(&p->tt, t);
+      op->kind = OK_RVAL;
+    }
+    return;
+  }
+  // An integer: the first type that holds it, as C lists them
+  u64 v = num.value;
+  bool dec = num.base == 10;
+  bool u = (num.suffix & LIT_SUFFIX_U) != 0;
+  u32 longs = (num.suffix & LIT_SUFFIX_LL) ? 2 : (num.suffix & LIT_SUFFIX_L) ? 1 : 0;
+  static const TypeId order_s[] = {T_INT, T_LONG, T_LLONG};
+  TypeId t = T_ULLONG;
+  for (u32 k = longs; k < 3; k++) {
+    TypeId st = order_s[k];
+    TypeId ut = type_unsigned_of(type_kind(&p->tt, st));
+    u32 bits = type_int_bits(&p->tt, st);
+    u64 smax = bits >= 64 ? (u64)INT64_MAX : ((u64)1 << (bits - 1)) - 1;
+    u64 umax = bits >= 64 ? UINT64_MAX : ((u64)1 << bits) - 1;
+    if (!u && v <= smax) {
+      t = st;
+      break;
+    }
+    if ((u || !dec) && v <= umax) {
+      t = ut;
+      break;
+    }
+  }
+  ps_op_int(op, t, (i64)v, true, loc);
+  if (imag) {
+    op->type = type_complex(&p->tt, t);
+    op->kind = OK_RVAL;
+    op->flags = 0;
+  }
+}
+
+static void ps_char(Parser *p, Operand *op) {
+  u32 len;
+  const u8 *sp = pp_spelling(p->pp, &p->tok, &len);
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  LitChar ch;
+  lit_char(sp, len, &p->lits, &p->scratch, &ch);
+  if (ch.status.error != LIT_OK) {
+    if (ch.status.error == LIT_ERR_EMPTY_CHAR) {
+      ps_error(p, loc, "empty character constant");
+    } else if (ch.status.error == LIT_ERR_CHAR_TOO_LONG) {
+      ps_error(p, loc, "character too large for enclosing character literal type");
+    } else if (ch.status.error == LIT_ERR_ESCAPE_RANGE) {
+      ps_error(p, loc, "escape sequence out of range");
+    } else if (ch.status.error == LIT_ERR_NO_HEX_DIGITS) {
+      ps_error(p, loc, "\\x used with no following hex digits");
+    } else {
+      ps_error(p, loc, "invalid character constant");
+    }
+    ps_op_error(op, loc);
+    return;
+  }
+  TypeId t = T_INT;
+  switch (ch.encoding) {
+  case LIT_ENC_WIDE:
+    t = p->target->wchar_type;
+    break;
+  case LIT_ENC_UTF16:
+    t = p->target->char16_type;
+    break;
+  case LIT_ENC_UTF32:
+    t = p->target->char32_type;
+    break;
+  case LIT_ENC_UTF8:
+    t = p->dialect.version >= STD_C23 ? T_UCHAR : T_INT;
+    break;
+  default:
+    break;
+  }
+  ps_op_int(op, t, ch.value, true, loc);
+}
+
+static void ps_string(Parser *p, Operand *op) {
+  const u8 *parts[256];
+  u32 n = 0;
+  u32 loc = p->tok.loc;
+  while (ps_is(p, TOK_STRING)) {
+    u32 len;
+    const u8 *sp = pp_spelling(p->pp, &p->tok, &len);
+    if (n < 256) {
+      parts[n++] = sp;
+    }
+    ps_advance(p);
+  }
+  LitString ls;
+  BufReset(&p->strings);
+  lit_string(parts, n, &p->lits, &p->strings, &ls);
+  TypeId elem = T_CHAR;
+  switch (ls.encoding) {
+  case LIT_ENC_WIDE:
+    elem = p->target->wchar_type;
+    break;
+  case LIT_ENC_UTF16:
+    elem = p->target->char16_type;
+    break;
+  case LIT_ENC_UTF32:
+    elem = p->target->char32_type;
+    break;
+  case LIT_ENC_UTF8:
+    elem = p->dialect.version >= STD_C23 ? T_UCHAR : T_CHAR;
+    break;
+  default:
+    break;
+  }
+  if (ls.status.error == LIT_ERR_CONCAT) {
+    ps_error(p, loc, "unsupported non-standard concatenation of string literals");
+  }
+  memset(op, 0, sizeof(*op));
+  op->type = type_array(&p->tt, elem, ls.units ? ls.units : 1, 0);
+  op->kind = OK_LVAL;
+  op->flags = OF_ADDR_KNOWN | OF_STRING;
+  op->sym = PS_SYM_STRING;
+  op->loc = loc;
+}
+
+static void ps_identifier(Parser *p, Operand *op) {
+  u32 name = p->tok.payload;
+  u32 loc = p->tok.loc;
+  bool maybe_cast = p->maybe_cast;
+  p->maybe_cast = false;
+  ps_advance(p);
+  u32 d = ps_lookup(p, name);
+  if (d == 0 && ps_is(p, TOK_LPAREN) && ps_foreign_builtin(p, name)) {
+    // Another target's builtin: Clang declares it implicitly, in the block
+    ps_error(p, loc, "use of unknown builtin '%.*s'", PS_NAME(p, name));
+    Decl x = {.name = name,
+              .type = type_func(&p->tt, T_INT, NULL, 0, false, false),
+              .loc = loc,
+              .kind = DK_FUNC,
+              .flags = DF_IMPLICIT,
+              .linkage = LINK_EXTERNAL,
+              .depth = p->depth};
+    d = ps_new_decl(p, x);
+    ps_bind(p, 0, name, d);
+  }
+  if (d == 0) {
+    d = ps_builtin_decl(p, name);
+  }
+  if (d == 0) {
+    const PsBuiltin *lib = ps_is(p, TOK_LPAREN) ? ps_libfunc(p, name) : NULL;
+    if (lib != NULL) {
+      // A library function: declared with its type, at file scope
+      TypeId t = ps_sig(p, lib->sig);
+      char b[200];
+      ps_error(p, loc, "call to undeclared library function '%.*s' with type '%s'; ISO C99 and later do not support implicit function declarations",
+               PS_NAME(p, name), ps_type_str(p, t, b, sizeof(b)));
+      Decl x = {.name = name,
+                .type = t,
+                .loc = loc,
+                .kind = DK_FUNC,
+                .flags = DF_IMPLICIT,
+                .linkage = LINK_EXTERNAL,
+                .depth = 0};
+      d = ps_new_decl(p, x);
+      if (p->ord[name] == 0) {
+        p->ord[name] = d;
+        BufAppend(&p->builtin_names, &name, sizeof(name));
+      }
+    } else if (ps_is(p, TOK_LPAREN)) {
+      // An implicit declaration: an error in C99 and later. Clang tries a
+      // typo correction for a note, which counts against its limit.
+      if (p->typos < PS_TYPO_LIMIT) {
+        p->typos++;
+      }
+      ps_error(p, loc, "call to undeclared function '%.*s'; ISO C99 and later do not support implicit function declarations",
+               PS_NAME(p, name));
+      TypeId t = type_func(&p->tt, T_INT, NULL, 0, false, false);
+      Decl x = {.name = name,
+                .type = t,
+                .loc = loc,
+                .kind = DK_FUNC,
+                .flags = DF_IMPLICIT,
+                .linkage = LINK_EXTERNAL,
+                .depth = p->depth};
+      d = ps_new_decl(p, x);
+      ps_bind(p, 0, name, d);
+      BufAppend(&p->implicits, &d, sizeof(d));
+    } else {
+      u32 flags = TY_VALUES | TY_KW_EXPR | TY_KW_REST | (maybe_cast ? TY_TYPES | TY_KW_TYPES : 0);
+      if (ps_is(p, TOK_ASSIGN) || ps_is(p, TOK_ARROW) || ps_is(p, TOK_DOT)) {
+        flags |= TY_OBJECTS;
+      }
+      u32 td, kw;
+      if (!ps_typo(p, name, loc, flags, &td, &kw)) {
+        ps_error(p, loc, "use of undeclared identifier '%.*s'", PS_NAME(p, name));
+        ps_op_error(op, loc);
+        return;
+      }
+      ps_error(p, loc, "use of undeclared identifier '%.*s'; did you mean '%s'?", PS_NAME(p, name),
+               (const char *)ps_typo_name(p, td, kw));
+      if (td == 0 || ps_decl(p, td)->kind == DK_TYPEDEF) {
+        ps_op_error(op, loc); // Clang does not recover from these
+        return;
+      }
+      d = td;
+    }
+  }
+  Decl *x = ps_decl(p, d);
+  memset(op, 0, sizeof(*op));
+  op->loc = loc;
+  op->decl = d;
+  if (x->flags & DF_INVALID) {
+    op->type = T_INT;
+    op->kind = OK_LVAL;
+    op->flags = OF_ANY;
+    return;
+  }
+  switch (x->kind) {
+  case DK_ENUM_CONST:
+    ps_op_int(op, x->type, x->value, true, loc);
+    op->decl = d;
+    return;
+  case DK_TYPEDEF:
+    ps_error(p, loc, "unexpected type name '%.*s': expected expression", PS_NAME(p, name));
+    ps_op_error(op, loc);
+    return;
+  case DK_FUNC:
+    if (x->flags & DF_UNAVAILABLE) {
+      ps_error(p, loc, "'%.*s' is unavailable", PS_NAME(p, name));
+    }
+    op->type = x->type;
+    op->kind = OK_LVAL;
+    op->flags = OF_ADDR_KNOWN;
+    op->sym = d;
+    return;
+  default:
+    op->type = x->type;
+    op->kind = OK_LVAL;
+    if (x->kind == DK_VAR && (x->depth == 0 || x->storage == SC_STATIC ||
+                              x->storage == SC_EXTERN)) {
+      op->flags = OF_ADDR_KNOWN;
+      op->sym = d;
+    }
+    if (x->storage == SC_REGISTER) {
+      op->flags |= OF_REGISTER;
+    }
+    if (x->flags & DF_UNAVAILABLE) {
+      ps_error(p, loc, "'%.*s' is unavailable", PS_NAME(p, name));
+    }
+    return;
+  }
+}
+
+// _Generic ( expr , type : expr , ... default : expr )
+static void ps_generic(Parser *p, Operand *op) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  if (!ps_expect(p, TOK_LPAREN)) {
+    ps_op_error(op, loc);
+    return;
+  }
+  Operand ctl;
+  ps_assign(p, &ctl);
+  bool bad = ctl.kind == OK_ERROR;
+  if (!bad) {
+    ps_rvalue(p, &ctl);
+  }
+  TypeId ct = TY_UNQUAL(ctl.type);
+  Operand chosen, def;
+  bool have = false, have_def = false;
+  ps_op_error(&chosen, loc);
+  ps_op_error(&def, loc);
+  while (ps_accept(p, TOK_COMMA)) {
+    bool is_def = false;
+    TypeId t = 0;
+    u32 tloc = p->tok.loc;
+    if (ps_accept_kw(p, ID_DEFAULT)) {
+      is_def = true;
+    } else {
+      t = ps_type_name(p);
+    }
+    ps_expect(p, TOK_COLON);
+    Operand e;
+    ps_assign(p, &e);
+    if (is_def) {
+      if (have_def) {
+        ps_error(p, tloc, "duplicate default generic association");
+      }
+      def = e;
+      have_def = true;
+    } else if (!bad && !have && type_compatible(&p->tt, TY_UNQUAL(t), ct)) {
+      chosen = e;
+      have = true;
+    }
+  }
+  ps_expect(p, TOK_RPAREN);
+  if (bad) {
+    ps_op_error(op, loc);
+  } else if (have) {
+    *op = chosen;
+  } else if (have_def) {
+    *op = def;
+  } else {
+    char b[200];
+    ps_error(p, ctl.loc, "controlling expression type '%s' not compatible with any generic association type",
+             ps_type_str(p, ct, b, sizeof(b)));
+    ps_op_error(op, loc);
+  }
+}
+
+static void ps_stmt_expr(Parser *p, Operand *op);
+
+// __builtin_offsetof ( type , designator )
+static void ps_offsetof(Parser *p, Operand *op) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  ps_expect(p, TOK_LPAREN);
+  TypeId t = ps_type_name(p);
+  ps_expect(p, TOK_COMMA);
+  u64 off = 0;
+  bool ok = true, known = true;
+  bool first = true;
+  char b[200];
+  for (;;) {
+    if (first || ps_is(p, TOK_DOT)) {
+      if (!first) {
+        ps_advance(p);
+      }
+      first = false;
+      if (!ps_is(p, TOK_IDENT)) {
+        ps_expected(p, "identifier");
+        ok = false;
+        break;
+      }
+      u32 name = p->tok.payload;
+      u32 nloc = p->tok.loc;
+      ps_advance(p);
+      if (!type_is_record(&p->tt, t)) {
+        ps_error(p, loc, "offsetof requires struct, union, or class type, '%s' invalid",
+                 ps_type_str(p, t, b, sizeof(b)));
+        ok = false;
+        break;
+      }
+      if (!type_is_complete(&p->tt, t)) {
+        ps_error(p, loc, "offsetof of incomplete type '%s'", ps_type_str(p, t, b, sizeof(b)));
+        ok = false;
+        break;
+      }
+      u32 foff;
+      u32 fi = type_find_field(&p->tt, t, name, &foff);
+      if (fi == UINT32_MAX) {
+        ps_error(p, nloc, "no member named '%.*s' in '%s'", PS_NAME(p, name),
+                 ps_type_str(p, t, b, sizeof(b)));
+        ok = false;
+        break;
+      }
+      const Field *f = &type_fields(&p->tt)[fi];
+      if (f->flags & FF_BITFIELD) {
+        ps_error(p, nloc, "cannot compute offset of bit-field '%.*s'", PS_NAME(p, name));
+        ok = false;
+      }
+      off += foff;
+      t = f->type;
+    } else if (ps_is(p, TOK_LBRACKET)) {
+      ps_advance(p);
+      Operand idx;
+      ps_expr(p, &idx);
+      ps_expect(p, TOK_RBRACKET);
+      if (type_kind(&p->tt, t) != TY_ARRAY) {
+        ps_error(p, loc, "subscripted value is not an array");
+        ok = false;
+        break;
+      }
+      t = type_base(&p->tt, t);
+      i64 v;
+      if (idx.kind != OK_ERROR) {
+        ps_rvalue(p, &idx);
+      }
+      if (ps_fold_int(p, &idx, &v)) {
+        off += (u64)v * type_size(&p->tt, t);
+      } else {
+        known = false;
+      }
+    } else {
+      break;
+    }
+  }
+  if (!ok) {
+    ps_skip_until(p, SKIP_RPAREN, false);
+  }
+  ps_expect(p, TOK_RPAREN);
+  if (!ok) {
+    ps_op_error(op, loc);
+    return;
+  }
+  ps_op_int(op, p->target->size_type, (i64)off, true, loc);
+  if (!known) {
+    ps_op_rval(op, p->target->size_type);
+  }
+}
+
+static void ps_primary(Parser *p, Operand *op) {
+  u32 loc = p->tok.loc;
+  switch (p->tok.kind) {
+  case TOK_IDENT:
+    ps_identifier(p, op);
+    return;
+  case TOK_NUMBER:
+    ps_number(p, op);
+    return;
+  case TOK_CHAR:
+    ps_char(p, op);
+    return;
+  case TOK_STRING:
+    ps_string(p, op);
+    return;
+  case TOK_LPAREN: {
+    if (ps_peek(p, 1)->kind == TOK_LBRACE) {
+      ps_stmt_expr(p, op);
+      return;
+    }
+    ps_advance(p);
+    p->maybe_cast = true; // what a typo may be taken for includes types
+    ps_expr(p, op);
+    if (!ps_accept(p, TOK_RPAREN)) {
+      if (op->kind != OK_ERROR) {
+        ps_expected_after(p, "')'");
+        ps_note(p, loc, "to match this '('");
+      } else {
+        ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+        ps_accept(p, TOK_RPAREN);
+      }
+      ps_op_error(op, loc);
+      return;
+    }
+    op->flags |= OF_PAREN;
+    op->loc = loc;
+    return;
+  }
+  case PS_TOK_KW:
+    switch (p->tok.aux) {
+    case ID__GENERIC:
+      ps_generic(p, op);
+      return;
+    case ID___BUILTIN_OFFSETOF:
+      ps_offsetof(p, op);
+      return;
+    case ID___BUILTIN_VA_ARG: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      Operand ap;
+      ps_assign(p, &ap);
+      ps_expect(p, TOK_COMMA);
+      TypeId t = ps_type_name(p);
+      ps_expect(p, TOK_RPAREN);
+      memset(op, 0, sizeof(*op));
+      op->type = t;
+      op->kind = OK_RVAL;
+      op->loc = loc;
+      return;
+    }
+    case ID___BUILTIN_TYPES_COMPATIBLE_P: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      TypeId a = ps_type_name(p);
+      ps_expect(p, TOK_COMMA);
+      TypeId b = ps_type_name(p);
+      ps_expect(p, TOK_RPAREN);
+      ps_op_int(op, T_INT, type_compatible(&p->tt, TY_UNQUAL(a), TY_UNQUAL(b)), true, loc);
+      return;
+    }
+    case ID___BUILTIN_CHOOSE_EXPR: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      Operand c, a, b;
+      u32 cloc = p->tok.loc;
+      ps_assign(p, &c);
+      ps_expect(p, TOK_COMMA);
+      ps_assign(p, &a);
+      ps_expect(p, TOK_COMMA);
+      ps_assign(p, &b);
+      ps_expect(p, TOK_RPAREN);
+      i64 v = 0;
+      if (c.kind == OK_ERROR) {
+        ps_op_error(op, loc);
+        return;
+      }
+      ps_rvalue(p, &c);
+      if (!ps_fold_int(p, &c, &v)) {
+        ps_error(p, cloc, "'__builtin_choose_expr' requires a constant expression");
+      }
+      *op = v ? a : b;
+      return;
+    }
+    case ID___BUILTIN_CONVERTVECTOR: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      Operand a;
+      ps_assign(p, &a);
+      ps_expect(p, TOK_COMMA);
+      TypeId t = ps_type_name(p);
+      ps_expect(p, TOK_RPAREN);
+      memset(op, 0, sizeof(*op));
+      op->type = t;
+      op->kind = OK_RVAL;
+      op->loc = loc;
+      return;
+    }
+    case ID___BUILTIN_BIT_CAST: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      TypeId t = ps_type_name(p);
+      ps_expect(p, TOK_COMMA);
+      Operand a;
+      ps_assign(p, &a);
+      ps_expect(p, TOK_RPAREN);
+      memset(op, 0, sizeof(*op));
+      op->type = t;
+      op->kind = OK_RVAL;
+      op->loc = loc;
+      return;
+    }
+    case ID___BUILTIN_AVAILABLE: {
+      ps_advance(p);
+      ps_expect(p, TOK_LPAREN);
+      ps_skip_until(p, SKIP_RPAREN, true);
+      ps_op_rval(op, T_INT);
+      op->loc = loc;
+      return;
+    }
+    case ID___FUNC__:
+    case ID___FUNCTION__:
+    case ID___PRETTY_FUNCTION__: {
+      ps_advance(p);
+      u32 len = 1;
+      if (p->in_fn && p->fn_decl != 0) {
+        len = StrLen(ident_name(p->idents, ps_decl(p, p->fn_decl)->name)) + 1;
+      }
+      memset(op, 0, sizeof(*op));
+      op->type = type_array(&p->tt, T_CHAR | TQ_CONST, len, 0);
+      op->kind = OK_LVAL;
+      op->flags = OF_ADDR_KNOWN;
+      op->sym = PS_SYM_STRING;
+      op->loc = loc;
+      return;
+    }
+    case ID_TRUE:
+    case ID_FALSE:
+      ps_advance(p);
+      ps_op_int(op, T_BOOL, p->prev.aux == ID_TRUE, true, loc);
+      return;
+    case ID_NULLPTR:
+      ps_advance(p);
+      memset(op, 0, sizeof(*op));
+      op->type = T_NULLPTR;
+      op->kind = OK_ADDR;
+      op->flags = OF_NPC;
+      op->loc = loc;
+      return;
+    default:
+      break;
+    }
+    break;
+  default:
+    break;
+  }
+  ps_expected(p, "expression");
+  ps_op_error(op, loc);
+}
+
+// --------------------------------------
+// Postfix expressions
+
+static void ps_check_incdec(Parser *p, Operand *op, bool inc, u32 loc);
+
+static bool ps_is_scalar_op(Parser *p, const Operand *op) {
+  return (op->flags & OF_ANY) || type_is_scalar(&p->tt, op->type);
+}
+
+// The members a member access names, through anonymous members
+static bool ps_member(Parser *p, Operand *op, bool arrow, u32 op_loc) {
+  char b[200];
+  ps_advance(p); // . or ->
+  if (!ps_is(p, TOK_IDENT)) {
+    ps_expected(p, "identifier");
+    ps_op_error(op, op_loc);
+    return false;
+  }
+  u32 name = p->tok.payload;
+  u32 nloc = p->tok.loc;
+  ps_advance(p);
+  if (op->kind == OK_ERROR) {
+    return false;
+  }
+  if (op->flags & OF_ANY) {
+    ps_op_rval(op, T_INT);
+    op->flags |= OF_ANY;
+    return true;
+  }
+  TypeId base = op->type;
+  bool via_ptr = false;
+  if (arrow) {
+    ps_rvalue(p, op);
+    base = op->type;
+    if (!type_is_pointer(&p->tt, base)) {
+      if (type_is_record(&p->tt, base)) {
+        ps_error(p, op_loc, "member reference type '%s' is not a pointer; did you mean to use '.'?",
+                 ps_type_str(p, base, b, sizeof(b)));
+        // Clang goes on as if it were .
+      } else {
+        ps_error(p, op_loc, "member reference type '%s' is not a pointer",
+                 ps_type_str(p, base, b, sizeof(b)));
+        ps_op_error(op, op_loc);
+        return false;
+      }
+    } else {
+      base = type_base(&p->tt, base);
+      via_ptr = true;
+    }
+  } else if (type_is_pointer(&p->tt, base) &&
+             type_is_record(&p->tt, type_base(&p->tt, base))) {
+    ps_error(p, op_loc, "member reference type '%s' is a pointer; did you mean to use '->'?",
+             ps_type_str(p, base, b, sizeof(b)));
+    ps_rvalue(p, op);
+    base = type_base(&p->tt, op->type);
+    via_ptr = true;
+  }
+  if (!type_is_record(&p->tt, base)) {
+    if (type_kind(&p->tt, base) == TY_VECTOR) {
+      // An ext_vector_type swizzle such as v.x or v.xy
+      ps_op_rval(op, type_base(&p->tt, base));
+      return true;
+    }
+    ps_error(p, op_loc, "member reference base type '%s' is not a structure or union",
+             ps_type_str(p, base, b, sizeof(b)));
+    ps_op_error(op, op_loc);
+    return false;
+  }
+  if (!type_is_complete(&p->tt, base)) {
+    ps_error(p, op_loc, "incomplete definition of type '%s'",
+             ps_type_str(p, base, b, sizeof(b)));
+    ps_op_error(op, op_loc);
+    return false;
+  }
+  u32 off;
+  u32 fi = type_find_field(&p->tt, base, name, &off);
+  if (fi == UINT32_MAX) {
+    ps_error(p, nloc, "no member named '%.*s' in '%s'", PS_NAME(p, name),
+             ps_type_str(p, TY_UNQUAL(base), b, sizeof(b)));
+    ps_op_error(op, op_loc);
+    return false;
+  }
+  const Field *f = &type_fields(&p->tt)[fi];
+  if (f->flags & FF_INVALID) {
+    ps_op_rval(op, T_INT);
+    op->kind = OK_LVAL;
+    op->flags = OF_ANY;
+    return true;
+  }
+  u32 quals = TY_QUALS(base);
+  bool known;
+  if (via_ptr) {
+    known = op->kind == OK_ADDR;
+  } else {
+    known = op->kind == OK_LVAL && (op->flags & OF_ADDR_KNOWN);
+  }
+  bool lval = via_ptr || op->kind == OK_LVAL;
+  u16 keep = op->flags & (OF_ANY | OF_RUNTIME);
+  op->type = type_qualify(&p->tt, f->type, quals);
+  op->kind = lval ? OK_LVAL : OK_RVAL;
+  op->flags = keep;
+  if (known) {
+    op->flags |= OF_ADDR_KNOWN;
+    op->v.i += off;
+  }
+  if (f->flags & FF_BITFIELD) {
+    op->flags |= OF_BITFIELD;
+    op->bit_width = f->bit_width;
+  }
+  if (!lval) {
+    op->flags |= OF_RUNTIME;
+  }
+  op->decl = 0;
+  return true;
+}
+
+static void ps_call(Parser *p, Operand *op) {
+  u32 lp = p->tok.loc;
+  ps_advance(p); // (
+  Operand fn = *op;
+  bool bad = fn.kind == OK_ERROR;
+  TypeId ft = 0;
+  u32 builtin = 0;
+  char b[200];
+  if (!bad) {
+    if (fn.decl != 0 && ps_decl(p, fn.decl)->kind == DK_FUNC) {
+      builtin = ps_decl(p, fn.decl)->builtin;
+    }
+    if (fn.flags & OF_ANY) {
+      ft = 0;
+    } else {
+      ps_rvalue(p, &fn);
+      if (type_is_pointer(&p->tt, fn.type) &&
+          type_kind(&p->tt, type_base(&p->tt, fn.type)) == TY_FUNC) {
+        ft = type_base(&p->tt, fn.type);
+      } else {
+        ps_error(p, lp, "called object type '%s' is not a function or function pointer",
+                 ps_type_str(p, fn.type, b, sizeof(b)));
+        bad = true;
+      }
+    }
+  }
+  const Type *fr = ft ? type_rec(&p->tt, ft) : NULL;
+  bool proto = fr && (fr->flags & TF_PROTO);
+  bool variadic = fr && (fr->flags & TF_VARIADIC);
+  const u32 *params = NULL;
+  u32 nparams = 0;
+  if (fr) {
+    const u32 *pp = (const u32 *)(void *)p->tt.params.data + fr->extra;
+    nparams = pp[0];
+    params = pp + 1;
+  }
+  bool generic = builtin == UINT32_MAX ||
+                 (builtin != 0 && PS_BUILTINS[builtin - 1].sig == NULL);
+  if (builtin != 0 && builtin != UINT32_MAX && PS_BUILTINS[builtin - 1].kind == BI_VA_START) {
+    generic = true;
+  }
+  Operand args[16];
+  u32 n = 0;
+  u32 extra_loc = 0;
+  bool any_error = false;
+  if (!ps_is(p, TOK_RPAREN)) {
+    for (;;) {
+      Operand a;
+      u32 aloc = p->tok.loc;
+      ps_assign(p, &a);
+      if (a.kind == OK_ERROR) {
+        any_error = true;
+        if (!ps_is(p, TOK_COMMA) && !ps_is(p, TOK_RPAREN)) {
+          // Clang skips the rest of the call without another error
+          ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+          ps_accept(p, TOK_RPAREN);
+          ps_op_error(op, op->loc);
+          return;
+        }
+      } else {
+        ps_rvalue(p, &a);
+        a.loc = aloc;
+        if (!bad && !generic && proto && n < nparams) {
+          ps_convert(p, &a, params[n], CV_ARG);
+        } else if (!bad && proto && !variadic && !generic && n == nparams && !extra_loc) {
+          extra_loc = aloc;
+        }
+      }
+      if (n < 16) {
+        args[n] = a;
+      }
+      n++;
+      if (!ps_accept(p, TOK_COMMA)) {
+        break;
+      }
+    }
+  }
+  u32 rp = p->tok.loc;
+  if (!ps_accept(p, TOK_RPAREN)) {
+    ps_expected_after(p, "')'");
+    ps_note(p, lp, "to match this '('");
+    ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI | SKIP_RBRACE, false);
+    ps_accept(p, TOK_RPAREN);
+    ps_op_error(op, op->loc);
+    return;
+  }
+  if (bad || any_error) {
+    ps_op_error(op, op->loc);
+    return;
+  }
+  if (!generic && proto) {
+    if (n < nparams) {
+      ps_error(p, rp, "too few arguments to function call, expected %s%u, have %u",
+               variadic ? "at least " : "", nparams, n);
+    } else if (extra_loc) {
+      ps_error(p, extra_loc, "too many arguments to function call, expected %u, have %u",
+               nparams, n);
+    }
+  }
+  u32 loc = op->loc;
+  memset(op, 0, sizeof(*op));
+  op->loc = loc;
+  op->kind = OK_RVAL;
+  op->flags = OF_RUNTIME;
+  if (fr == NULL) {
+    op->type = T_INT;
+    op->flags |= OF_ANY;
+    return;
+  }
+  op->type = TY_UNQUAL(fr->base);
+  if (builtin != 0) {
+    // Builtin calls fold in Clang where it matters: initializers of
+    // statics and constant expressions
+    op->flags = OF_ANY;
+    if (builtin == UINT32_MAX) {
+      const Decl *d = ps_decl(p, fn.decl);
+      const u8 *nm = ident_name(p->idents, d->name);
+      op->type = ps_generic_result(p, nm, StrLen(nm), args, n < 16 ? n : 16);
+    } else if (PS_BUILTINS[builtin - 1].kind == BI_CONSTANT_P) {
+      // Always a constant: whether the argument folds
+      bool c = n > 0 && (args[0].kind == OK_CONST ||
+                         (args[0].kind == OK_ADDR &&
+                          (args[0].sym == 0 || args[0].sym == PS_SYM_STRING)));
+      ps_op_int(op, T_INT, c, true, loc);
+    } else if (PS_BUILTINS[builtin - 1].sig != NULL) {
+      const char *nm = PS_BUILTINS[builtin - 1].name;
+      // Folding the few whose values constant expressions use
+      if (n == 1 && args[0].kind == OK_CONST && type_is_integer(&p->tt, args[0].type)) {
+        u64 x = args[0].v.u;
+        i64 r = 0;
+        bool folded = true;
+        if (strcmp(nm, "__builtin_bswap16") == 0) {
+          r = (i64)(((x & 0xFF) << 8) | ((x >> 8) & 0xFF));
+        } else if (strcmp(nm, "__builtin_bswap32") == 0) {
+          r = (i64)__builtin_bswap32((u32)x);
+        } else if (strcmp(nm, "__builtin_bswap64") == 0) {
+          r = (i64)__builtin_bswap64(x);
+        } else if (strcmp(nm, "__builtin_popcount") == 0 || strcmp(nm, "__builtin_popcountl") == 0 ||
+                   strcmp(nm, "__builtin_popcountll") == 0) {
+          r = __builtin_popcountll(x);
+        } else if (strcmp(nm, "__builtin_expect") == 0) {
+          r = (i64)x;
+        } else {
+          folded = false;
+        }
+        if (folded) {
+          ps_op_int(op, op->type, ps_wrap(p, op->type, (u64)r), true, loc);
+        }
+      } else if (n == 2 && strcmp(nm, "__builtin_expect") == 0 && args[0].kind == OK_CONST) {
+        ps_op_int(op, T_LONG, args[0].v.i, (args[0].flags & OF_ICE) != 0, loc);
+      }
+    }
+  }
+}
+
+static void ps_postfix_ops(Parser *p, Operand *op) {
+  char b[200];
+  for (;;) {
+    u32 loc = p->tok.loc;
+    switch (p->tok.kind) {
+    case TOK_LBRACKET: {
+      ps_advance(p);
+      Operand idx;
+      ps_expr(p, &idx);
+      if (!ps_accept(p, TOK_RBRACKET)) {
+        ps_expected_after(p, "']'");
+        ps_note(p, loc, "to match this '['");
+        ps_op_error(op, op->loc);
+        ps_skip_until(p, SKIP_RBRACKET | SKIP_SEMI | SKIP_RBRACE, false);
+        ps_accept(p, TOK_RBRACKET);
+        continue;
+      }
+      if (op->kind == OK_ERROR || idx.kind == OK_ERROR) {
+        ps_op_error(op, op->loc);
+        continue;
+      }
+      if (op->flags & OF_ANY) {
+        ps_op_rval(op, T_INT);
+        op->kind = OK_LVAL;
+        op->flags = OF_ANY;
+        continue;
+      }
+      // A vector element
+      if (type_kind(&p->tt, op->type) == TY_VECTOR) {
+        u32 start = op->loc;
+        bool lv = op->kind == OK_LVAL;
+        op->type = type_base(&p->tt, op->type);
+        op->kind = lv ? OK_LVAL : OK_RVAL;
+        op->flags = OF_RUNTIME;
+        op->loc = start;
+        continue;
+      }
+      ps_rvalue(p, op);
+      ps_rvalue(p, &idx);
+      Operand *ptr = op, *ix = &idx;
+      if (!type_is_pointer(&p->tt, op->type) && type_is_pointer(&p->tt, idx.type)) {
+        ptr = &idx;
+        ix = op;
+      }
+      if (!type_is_pointer(&p->tt, ptr->type)) {
+        ps_error(p, op->loc, "subscripted value is not an array, pointer, or vector");
+        ps_op_error(op, op->loc);
+        continue;
+      }
+      if (!type_is_integer(&p->tt, ix->type) && !(ix->flags & OF_ANY)) {
+        ps_error(p, ix->loc, "array subscript is not an integer");
+        ps_op_error(op, op->loc);
+        continue;
+      }
+      TypeId elem = type_base(&p->tt, ptr->type);
+      if (type_kind(&p->tt, elem) == TY_FUNC) {
+        ps_error(p, op->loc, "subscript of pointer to function type '%s'",
+                 ps_type_str(p, elem, b, sizeof(b)));
+        ps_op_error(op, op->loc);
+        continue;
+      }
+      if (!type_is_complete(&p->tt, elem) && !type_is_void(elem)) {
+        ps_error(p, op->loc, "subscript of pointer to incomplete type '%s'",
+                 ps_type_str(p, elem, b, sizeof(b)));
+        ps_op_error(op, op->loc);
+        continue;
+      }
+      u32 start = op->loc;
+      bool known = ptr->kind == OK_ADDR && ix->kind == OK_CONST;
+      i64 off = known ? ptr->v.i + ix->v.i * (i64)type_size(&p->tt, elem) : 0;
+      u32 sym = ptr->sym;
+      u16 rt = (ptr->flags | ix->flags) & OF_RUNTIME;
+      memset(op, 0, sizeof(*op));
+      op->type = elem;
+      op->kind = OK_LVAL;
+      op->loc = start;
+      op->flags = rt;
+      if (known) {
+        op->flags |= OF_ADDR_KNOWN;
+        op->sym = sym;
+        op->v.i = off;
+      }
+      continue;
+    }
+    case TOK_LPAREN:
+      ps_call(p, op);
+      continue;
+    case TOK_DOT:
+    case TOK_ARROW:
+      ps_member(p, op, p->tok.kind == TOK_ARROW, loc);
+      continue;
+    case TOK_INC:
+    case TOK_DEC: {
+      bool inc = p->tok.kind == TOK_INC;
+      ps_advance(p);
+      if (op->kind == OK_ERROR) {
+        continue;
+      }
+      ps_check_incdec(p, op, inc, loc);
+      continue;
+    }
+    default:
+      return;
+    }
+  }
+}
+
+// --------------------------------------
+// Assignability
+
+// Whether a record type has a const member, at any depth
+static bool ps_has_const_member(Parser *p, TypeId t, u32 *name) {
+  if (!type_is_record(&p->tt, t) || !type_is_complete(&p->tt, t)) {
+    return false;
+  }
+  const TagInfo *info = type_tag(&p->tt, t);
+  for (u32 k = 0; k < info->field_count; k++) {
+    const Field *f = &type_fields(&p->tt)[info->field_start + k];
+    if (TY_QUALS(f->type) & TQ_CONST) {
+      *name = f->name;
+      return true;
+    }
+    TypeId ft = f->type;
+    while (type_kind(&p->tt, ft) == TY_ARRAY) {
+      ft = type_base(&p->tt, ft);
+      if (TY_QUALS(ft) & TQ_CONST) {
+        *name = f->name;
+        return true;
+      }
+    }
+    if (ps_has_const_member(p, ft, name)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Checks that op can be assigned to; what is the verb's subject in messages
+static bool ps_check_modifiable(Parser *p, const Operand *op, u32 loc) {
+  char b[200];
+  if (op->kind == OK_ERROR) {
+    return false;
+  }
+  if (op->flags & OF_ANY) {
+    return true;
+  }
+  if (op->kind != OK_LVAL) {
+    ps_error(p, loc, "expression is not assignable");
+    return false;
+  }
+  TypeId t = op->type;
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ARRAY) {
+    ps_error(p, loc, "array type '%s' is not assignable", ps_type_str(p, t, b, sizeof(b)));
+    return false;
+  }
+  if (k == TY_FUNC) {
+    ps_error(p, loc, "non-object type '%s' is not assignable", ps_type_str(p, t, b, sizeof(b)));
+    return false;
+  }
+  if (TY_QUALS(t) & TQ_CONST) {
+    if (op->decl != 0) {
+      const Decl *d = ps_decl(p, op->decl);
+      ps_error(p, loc, "cannot assign to variable '%.*s' with const-qualified type '%s'",
+               PS_NAME(p, d->name), ps_type_str(p, t, b, sizeof(b)));
+    } else {
+      ps_error(p, loc, "read-only variable is not assignable");
+    }
+    return false;
+  }
+  u32 member;
+  if (ps_has_const_member(p, t, &member)) {
+    ps_error(p, loc, "cannot assign to lvalue with const-qualified data member '%.*s'",
+             PS_NAME(p, member));
+    return false;
+  }
+  if (!type_is_complete(&p->tt, t)) {
+    ps_error(p, loc, "incomplete type '%s' is not assignable", ps_type_str(p, t, b, sizeof(b)));
+    return false;
+  }
+  return true;
+}
+
+static void ps_check_incdec(Parser *p, Operand *op, bool inc, u32 loc) {
+  (void)loc;
+  char b[200];
+  if (op->kind == OK_ERROR) {
+    return;
+  }
+  if (op->flags & OF_ANY) {
+    ps_op_rval(op, T_INT);
+    op->flags |= OF_ANY;
+    return;
+  }
+  TypeId t = TY_UNQUAL(op->type);
+  bool ok_type = type_is_arith(&p->tt, t) || type_is_pointer(&p->tt, t);
+  if (!ok_type && op->kind == OK_LVAL && type_kind(&p->tt, t) != TY_ARRAY) {
+    ps_error(p, op->loc, "cannot %s value of type '%s'", inc ? "increment" : "decrement",
+             ps_type_str(p, op->type, b, sizeof(b)));
+    ps_op_error(op, op->loc);
+    return;
+  }
+  if (!ps_check_modifiable(p, op, op->loc)) {
+    ps_op_error(op, op->loc);
+    return;
+  }
+  if (type_is_pointer(&p->tt, t)) {
+    TypeId e = type_base(&p->tt, t);
+    if (!type_is_complete(&p->tt, e) && !type_is_void(e) &&
+        type_kind(&p->tt, e) != TY_FUNC) {
+      ps_error(p, op->loc, "arithmetic on a pointer to an incomplete type '%s'",
+               ps_type_str(p, e, b, sizeof(b)));
+    }
+  }
+  ps_op_rval(op, t);
+  op->flags |= OF_RUNTIME;
+}
+
+// --------------------------------------
+// Unary expressions
+
+static u64 ps_sizeof_type(Parser *p, TypeId t, u32 loc, const char *what, bool *ok) {
+  char b[200];
+  *ok = true;
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_FUNC || type_is_void(t)) {
+    return 1; // a GNU extension
+  }
+  if (!type_is_complete(&p->tt, t)) {
+    if (k == TY_ARRAY && (type_rec(&p->tt, t)->flags & TF_VLA)) {
+      *ok = false; // known only at run time
+      return 0;
+    }
+    ps_error(p, loc, "invalid application of '%s' to an incomplete type '%s'", what,
+             ps_type_str(p, t, b, sizeof(b)));
+    *ok = false;
+    return 0;
+  }
+  if (k == TY_ARRAY && (type_rec(&p->tt, t)->flags & TF_VLA)) {
+    *ok = false;
+    return 0;
+  }
+  return type_size(&p->tt, t);
+}
+
+static bool ps_type_has_vla(Parser *p, TypeId t) {
+  while (type_kind(&p->tt, t) == TY_ARRAY) {
+    if (type_rec(&p->tt, t)->flags & TF_VLA) {
+      return true;
+    }
+    t = type_base(&p->tt, t);
+  }
+  return false;
+}
+
+static void ps_compound_literal(Parser *p, Operand *op, TypeId t, u32 loc);
+
+// Whether the token after the current one starts a type name
+static bool ps_next_starts_type_name(Parser *p) {
+  const PPToken *n = ps_peek(p, 1);
+  PPToken save = p->tok;
+  p->tok = *n;
+  bool r = ps_starts_type_name(p);
+  p->tok = save;
+  return r;
+}
+
+// sizeof, _Alignof and __alignof__
+static void ps_sizeof(Parser *p, Operand *op, bool align) {
+  u32 loc = p->tok.loc;
+  const char *what = align ? (p->tok.aux == ID__ALIGNOF ? "_Alignof" : "__alignof") : "sizeof";
+  ps_advance(p);
+  TypeId t;
+  bool vla = false;
+  bool bitfield = false;
+  if (ps_is(p, TOK_LPAREN) && ps_next_starts_type_name(p)) {
+    u32 lp = p->tok.loc;
+    ps_advance(p);
+    t = ps_type_name(p);
+    if (!ps_accept(p, TOK_RPAREN)) {
+      ps_expected_after(p, "')'");
+      ps_note(p, lp, "to match this '('");
+      ps_op_error(op, loc);
+      return;
+    }
+    if (ps_is(p, TOK_LBRACE)) {
+      // sizeof (T){...}: a compound literal
+      Operand cl;
+      ps_compound_literal(p, &cl, t, lp);
+      ps_postfix_ops(p, &cl);
+      if (cl.kind == OK_ERROR) {
+        ps_op_error(op, loc);
+        return;
+      }
+      t = cl.type;
+    }
+    vla = ps_type_has_vla(p, t);
+  } else {
+    Operand e;
+    ps_unary(p, &e);
+    if (e.kind == OK_ERROR) {
+      ps_op_error(op, loc);
+      return;
+    }
+    if (e.flags & OF_ANY) {
+      ps_op_int(op, p->target->size_type, 1, true, loc);
+      op->kind = OK_RVAL;
+      op->flags = OF_ANY;
+      return;
+    }
+    t = e.type;
+    bitfield = (e.flags & OF_BITFIELD) != 0;
+    vla = ps_type_has_vla(p, t);
+  }
+  if (bitfield) {
+    ps_error(p, loc, "invalid application of '%s' to bit-field", what);
+    ps_op_error(op, loc);
+    return;
+  }
+  if (vla) {
+    ps_op_rval(op, p->target->size_type);
+    op->flags = OF_RUNTIME;
+    op->loc = loc;
+    return;
+  }
+  bool ok;
+  u64 v;
+  if (align) {
+    TypeId at = t;
+    while (type_kind(&p->tt, at) == TY_ARRAY) {
+      at = type_base(&p->tt, at);
+    }
+    if (!type_is_complete(&p->tt, at) && !type_is_void(at) &&
+        type_kind(&p->tt, at) != TY_FUNC) {
+      char b[200];
+      ps_error(p, loc, "invalid application of '%s' to an incomplete type '%s'", what,
+               ps_type_str(p, at, b, sizeof(b)));
+      ps_op_error(op, loc);
+      return;
+    }
+    v = type_is_void(at) || type_kind(&p->tt, at) == TY_FUNC ? 1 : type_align(&p->tt, at);
+    ok = true;
+  } else {
+    v = ps_sizeof_type(p, t, loc, what, &ok);
+  }
+  if (!ok) {
+    ps_op_error(op, loc);
+    return;
+  }
+  ps_op_int(op, p->target->size_type, (i64)v, true, loc);
+}
+
+static void ps_unary(Parser *p, Operand *op) {
+  u32 loc = p->tok.loc;
+  char b[200];
+  if (!ps_is(p, TOK_IDENT)) {
+    p->maybe_cast = false;
+  }
+  switch (p->tok.kind) {
+  case TOK_INC:
+  case TOK_DEC: {
+    bool inc = p->tok.kind == TOK_INC;
+    ps_advance(p);
+    ps_unary(p, op);
+    ps_check_incdec(p, op, inc, loc);
+    op->loc = loc;
+    return;
+  }
+  case TOK_AMP: {
+    ps_advance(p);
+    ps_cast(p, op);
+    if (op->kind == OK_ERROR) {
+      op->loc = loc;
+      return;
+    }
+    if (op->flags & OF_ANY) {
+      ps_op_rval(op, type_pointer(&p->tt, T_VOID));
+      op->flags |= OF_ANY;
+      op->loc = loc;
+      return;
+    }
+    if (op->kind != OK_LVAL) {
+      ps_error(p, loc, "cannot take the address of an rvalue of type '%s'",
+               ps_type_str(p, op->type, b, sizeof(b)));
+      ps_op_error(op, loc);
+      return;
+    }
+    if (op->flags & OF_BITFIELD) {
+      ps_error(p, loc, "address of bit-field requested");
+      ps_op_error(op, loc);
+      return;
+    }
+    if (op->flags & OF_REGISTER) {
+      ps_error(p, loc, "address of register variable requested");
+      ps_op_error(op, loc);
+      return;
+    }
+    TypeId pt = type_pointer(&p->tt, op->type);
+    bool known = (op->flags & OF_ADDR_KNOWN) != 0;
+    op->type = pt;
+    op->kind = known ? OK_ADDR : OK_RVAL;
+    op->flags = known ? 0 : OF_RUNTIME;
+    op->loc = loc;
+    op->decl = 0;
+    return;
+  }
+  case TOK_STAR: {
+    ps_advance(p);
+    ps_cast(p, op);
+    if (op->kind == OK_ERROR) {
+      op->loc = loc;
+      return;
+    }
+    if (op->flags & OF_ANY) {
+      op->kind = OK_LVAL;
+      op->loc = loc;
+      return;
+    }
+    ps_rvalue(p, op);
+    if (!type_is_pointer(&p->tt, op->type)) {
+      ps_error(p, loc, "indirection requires pointer operand ('%s' invalid)",
+               ps_type_str(p, op->type, b, sizeof(b)));
+      ps_op_error(op, loc);
+      return;
+    }
+    TypeId t = type_base(&p->tt, op->type);
+    bool known = op->kind == OK_ADDR;
+    u16 rt = op->flags & OF_RUNTIME;
+    op->type = t;
+    op->kind = OK_LVAL;
+    op->flags = rt | (known ? OF_ADDR_KNOWN : 0);
+    op->loc = loc;
+    op->decl = 0;
+    if (type_kind(&p->tt, t) == TY_FUNC) {
+      op->flags |= known ? OF_ADDR_KNOWN : 0;
+    }
+    return;
+  }
+  case TOK_PLUS:
+  case TOK_MINUS:
+  case TOK_TILDE:
+  case TOK_BANG: {
+    u8 k = p->tok.kind;
+    ps_advance(p);
+    ps_cast(p, op);
+    if (op->kind == OK_ERROR) {
+      op->loc = loc;
+      return;
+    }
+    if (op->flags & OF_ANY) {
+      ps_op_rval(op, T_INT);
+      op->flags |= OF_ANY;
+      op->loc = loc;
+      return;
+    }
+    ps_rvalue(p, op);
+    TypeId t = op->type;
+    bool ok;
+    if (k == TOK_BANG) {
+      ok = type_is_scalar(&p->tt, t);
+    } else if (k == TOK_TILDE) {
+      ok = type_is_integer(&p->tt, t) || type_kind(&p->tt, t) == TY_COMPLEX ||
+           (type_kind(&p->tt, t) == TY_VECTOR);
+    } else {
+      ok = type_is_arith(&p->tt, t) || type_kind(&p->tt, t) == TY_VECTOR;
+    }
+    if (!ok) {
+      ps_error(p, loc, "invalid argument type '%s' to unary expression",
+               ps_type_str(p, t, b, sizeof(b)));
+      ps_op_error(op, loc);
+      return;
+    }
+    if (k == TOK_BANG) {
+      if (op->kind == OK_CONST) {
+        bool z = ps_is_float_type(p, t) ? op->v.f == 0 : op->v.i == 0;
+        ps_op_int(op, T_INT, z, (op->flags & OF_ICE) != 0, loc);
+      } else if (op->kind == OK_ADDR && op->sym != 0) {
+        ps_op_int(op, T_INT, 0, false, loc);
+      } else if (op->kind == OK_ADDR) {
+        ps_op_int(op, T_INT, op->v.i == 0, false, loc);
+      } else {
+        ps_op_rval(op, T_INT);
+      }
+      op->loc = loc;
+      return;
+    }
+    if (type_is_integer(&p->tt, t)) {
+      TypeId pt = type_promote(&p->tt, t);
+      if (op->kind == OK_CONST) {
+        ps_const_convert(p, op, pt);
+        if (k == TOK_MINUS) {
+          op->v.i = ps_wrap(p, pt, (u64)0 - op->v.u);
+        } else if (k == TOK_TILDE) {
+          op->v.i = ps_wrap(p, pt, ~op->v.u);
+        }
+      } else {
+        ps_op_rval(op, pt);
+      }
+    } else if (ps_is_float_type(p, t) && op->kind == OK_CONST) {
+      if (k == TOK_MINUS) {
+        op->v.f = -op->v.f;
+      }
+    } else if (op->kind != OK_RVAL) {
+      ps_op_rval(op, t);
+    }
+    op->loc = loc;
+    return;
+  }
+  case TOK_CARET: {
+    // ^ ... { }: a block literal
+    ps_advance(p);
+    TypeId ret = T_VOID;
+    u32 pstart = 0, pcount = 0;
+    if (!ps_is(p, TOK_LBRACE)) {
+      DeclSpec ds;
+      TypeId base = T_INT;
+      if (ps_starts_specs(p) && ps_decl_specs(p, &ds, DS_TYPE)) {
+        base = ds.type;
+      }
+      Declarator d;
+      ps_declarator(p, &d, D_ABSTRACT, base);
+      if (d.is_fn) {
+        pstart = d.pstart;
+        pcount = d.pcount;
+        ret = type_base(&p->tt, d.type);
+      }
+    }
+    if (!ps_is(p, TOK_LBRACE)) {
+      ps_expected(p, "'{'");
+      ps_op_error(op, loc);
+      return;
+    }
+    bool saved_block = p->in_block;
+    bool saved_in = p->in_fn;
+    u32 saved_loops = p->loops, saved_breaks = p->breaks;
+    u64 saved_switches = p->switches.len;
+    p->in_block = true;
+    p->in_fn = true;
+    p->loops = p->breaks = 0;
+    ps_scope_push(p, 0);
+    for (u32 k = 0; k < pcount; k++) {
+      u32 di = ps_param_pairs(p)[pstart + 2 * k + 1];
+      Decl *x = ps_decl(p, di);
+      if (x->name != 0) {
+        x->depth = p->depth;
+        ps_bind(p, 0, x->name, di);
+      }
+    }
+    u32 saved_depth = p->stmt_expr_depth;
+    p->stmt_expr_depth = 0;
+    ps_compound_stmt(p, false);
+    p->stmt_expr_depth = saved_depth;
+    ps_scope_pop(p);
+    p->in_block = saved_block;
+    p->in_fn = saved_in;
+    p->loops = saved_loops;
+    p->breaks = saved_breaks;
+    p->switches.len = saved_switches;
+    memset(op, 0, sizeof(*op));
+    op->type = type_pointer(&p->tt, type_func(&p->tt, ret, NULL, 0, false, false));
+    op->kind = OK_RVAL;
+    op->flags = OF_ANY;
+    op->loc = loc;
+    ps_postfix_ops(p, op);
+    return;
+  }
+  case TOK_ANDAND: {
+    // &&label: the GNU address of a label
+    ps_advance(p);
+    if (!ps_is(p, TOK_IDENT)) {
+      ps_expected(p, "identifier");
+      ps_op_error(op, loc);
+      return;
+    }
+    if (p->fn_decl == 0) {
+      // Clang leaves the name unconsumed, so what holds it gives up too
+      ps_error(p, p->tok.loc, "use of address-of-label extension outside of a function body");
+      ps_op_error(op, loc);
+      return;
+    }
+    u32 name = p->tok.payload;
+    Label *l = &p->labels[name];
+    if (!l->defined && !l->used) {
+      l->loc = p->tok.loc;
+      BufAppend(&p->label_ids, &name, sizeof(name));
+    }
+    l->used = true;
+    ps_advance(p);
+    memset(op, 0, sizeof(*op));
+    op->type = type_pointer(&p->tt, T_VOID);
+    op->kind = OK_ADDR;
+    op->sym = PS_SYM_STRING;
+    op->loc = loc;
+    return;
+  }
+  case PS_TOK_KW:
+    switch (p->tok.aux) {
+    case ID_SIZEOF:
+      ps_sizeof(p, op, false);
+      ps_postfix_ops(p, op);
+      return;
+    case ID__ALIGNOF:
+    case ID___ALIGNOF__:
+      ps_sizeof(p, op, true);
+      return;
+    case ID___EXTENSION__:
+      ps_advance(p);
+      ps_cast(p, op);
+      return;
+    case ID___REAL__:
+    case ID___IMAG__: {
+      ps_advance(p);
+      ps_cast(p, op);
+      if (op->kind == OK_ERROR || (op->flags & OF_ANY)) {
+        return;
+      }
+      TypeId t = TY_UNQUAL(op->type);
+      if (type_kind(&p->tt, t) == TY_COMPLEX) {
+        bool lv = op->kind == OK_LVAL;
+        op->type = type_base(&p->tt, t);
+        op->kind = lv ? OK_LVAL : OK_RVAL;
+        op->flags = OF_RUNTIME;
+      } else if (!type_is_arith(&p->tt, t)) {
+        ps_error(p, loc, "invalid type '%s' to %s operator",
+                 ps_type_str(p, t, b, sizeof(b)), p->prev.aux == ID___REAL__ ? "__real" : "__imag");
+        ps_op_error(op, loc);
+      } else {
+        ps_rvalue(p, op);
+      }
+      op->loc = loc;
+      return;
+    }
+    default:
+      break;
+    }
+    break;
+  default:
+    break;
+  }
+  ps_primary(p, op);
+  ps_postfix_ops(p, op);
+}
+
+// --------------------------------------
+// Casts
+
+static void ps_compound_literal(Parser *p, Operand *op, TypeId t, u32 loc) {
+  char b[200];
+  bool is_static = !p->in_fn;
+  if (type_kind(&p->tt, t) == TY_ARRAY && (type_rec(&p->tt, t)->flags & TF_VLA)) {
+    ps_error(p, loc, "compound literal has variable-length array type");
+    ps_skip_until(p, SKIP_RBRACE, false);
+    ps_accept(p, TOK_RBRACE);
+    ps_op_error(op, loc);
+    return;
+  }
+  if (!type_is_complete(&p->tt, t) && type_kind(&p->tt, t) != TY_ARRAY) {
+    ps_error(p, loc, "variable has incomplete type '%s'", ps_type_str(p, t, b, sizeof(b)));
+    ps_advance(p);
+    ps_skip_until(p, SKIP_RBRACE, true);
+    ps_op_error(op, loc);
+    return;
+  }
+  ps_init_braced(p, &t, is_static);
+  memset(op, 0, sizeof(*op));
+  op->type = t;
+  op->kind = OK_LVAL;
+  op->loc = loc;
+  if (is_static) {
+    op->flags = OF_ADDR_KNOWN;
+    op->sym = PS_SYM_STRING;
+  } else {
+    op->flags = OF_RUNTIME;
+  }
+}
+
+static void ps_cast(Parser *p, Operand *op) {
+  if (!ps_is(p, TOK_LPAREN)) {
+    ps_unary(p, op);
+    return;
+  }
+  if (!ps_next_starts_type_name(p)) {
+    ps_unary(p, op);
+    return;
+  }
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  TypeId t = ps_type_name(p);
+  if (!ps_accept(p, TOK_RPAREN)) {
+    ps_expected_after(p, "')'");
+    ps_note(p, loc, "to match this '('");
+    ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+    ps_accept(p, TOK_RPAREN);
+    ps_op_error(op, loc);
+    return;
+  }
+  if (ps_is(p, TOK_LBRACE)) {
+    ps_compound_literal(p, op, t, loc);
+    ps_postfix_ops(p, op);
+    return;
+  }
+  ps_cast(p, op);
+  if (op->kind == OK_ERROR) {
+    op->loc = loc;
+    return;
+  }
+  char b[200];
+  TypeId to = TY_UNQUAL(t);
+  if (op->flags & OF_ANY) {
+    ps_op_rval(op, to);
+    op->flags |= OF_ANY;
+    op->loc = loc;
+    return;
+  }
+  if (type_is_void(to)) {
+    ps_rvalue(p, op);
+    ps_op_rval(op, T_VOID);
+    op->loc = loc;
+    return;
+  }
+  // A cast to a union from one of its members' types, a GNU extension
+  if (type_kind(&p->tt, to) == TY_UNION) {
+    ps_rvalue(p, op);
+    const TagInfo *info = type_tag(&p->tt, to);
+    bool found = false;
+    for (u32 k = 0; k < info->field_count && !found; k++) {
+      found = type_compatible(&p->tt, TY_UNQUAL(type_fields(&p->tt)[info->field_start + k].type),
+                              TY_UNQUAL(op->type));
+    }
+    if (!found && !type_compatible(&p->tt, to, TY_UNQUAL(op->type))) {
+      ps_error(p, op->loc, "cast to union type from type '%s' not present in union",
+               ps_type_str(p, op->type, b, sizeof(b)));
+      ps_op_error(op, loc);
+      return;
+    }
+    ps_op_rval(op, to);
+    op->loc = loc;
+    return;
+  }
+  ps_rvalue(p, op);
+  TypeId from = TY_UNQUAL(op->type);
+  bool to_scalar = type_is_scalar(&p->tt, to);
+  bool vec = type_kind(&p->tt, to) == TY_VECTOR || type_kind(&p->tt, from) == TY_VECTOR;
+  if (vec) {
+    if (type_kind(&p->tt, to) == TY_VECTOR && type_kind(&p->tt, from) == TY_VECTOR &&
+        type_size(&p->tt, to) != type_size(&p->tt, from)) {
+      ps_error(p, loc, "invalid conversion between vector type '%s' and '%s' of different size",
+               ps_type_str(p, from, b, sizeof(b)), "vector");
+      ps_op_error(op, loc);
+      return;
+    }
+    ps_op_rval(op, to);
+    op->loc = loc;
+    return;
+  }
+  if (!to_scalar) {
+    if (type_compatible(&p->tt, to, from) && type_is_record(&p->tt, to)) {
+      // A cast to the same struct: a GNU extension
+      ps_op_rval(op, to);
+      op->loc = loc;
+      return;
+    }
+    ps_error(p, loc, "used type '%s' where arithmetic or pointer type is required",
+             ps_type_str(p, t, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  if (!type_is_scalar(&p->tt, from)) {
+    ps_error(p, op->loc, "operand of type '%s' where arithmetic or pointer type is required",
+             ps_type_str(p, from, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  bool tp = type_is_pointer(&p->tt, to), fp = type_is_pointer(&p->tt, from);
+  if (tp && ps_is_float_type(p, from)) {
+    ps_error(p, op->loc, "operand of type '%s' cannot be cast to a pointer type",
+             ps_type_str(p, from, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  if (fp && ps_is_float_type(p, to)) {
+    ps_error(p, op->loc, "pointer cannot be cast to type '%s'", ps_type_str(p, to, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  if (tp && type_kind(&p->tt, from) == TY_COMPLEX) {
+    ps_error(p, op->loc, "operand of type '%s' cannot be cast to a pointer type",
+             ps_type_str(p, from, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  if (fp && type_kind(&p->tt, to) == TY_COMPLEX) {
+    ps_error(p, op->loc, "pointer cannot be cast to type '%s'", ps_type_str(p, to, b, sizeof(b)));
+    ps_op_error(op, loc);
+    return;
+  }
+  if (op->kind == OK_CONST) {
+    bool npc = tp && TY_UNQUAL(type_base(&p->tt, to)) == T_VOID && ps_is_npc(p, op);
+    bool was_float = ps_is_float_type(p, from);
+    bool ice = (op->flags & OF_ICE) != 0;
+    ps_const_convert(p, op, to);
+    if (op->kind == OK_CONST && type_is_integer(&p->tt, to)) {
+      // A floating constant cast straight to an integer stays an ICE
+      op->flags = ice || was_float ? OF_ICE : 0;
+    } else if (op->kind == OK_ADDR) {
+      op->flags = npc ? OF_NPC : 0;
+      op->v.i = op->v.i;
+    } else if (op->kind == OK_CONST) {
+      op->flags = 0;
+    }
+  } else if (op->kind == OK_ADDR) {
+    if (type_is_integer(&p->tt, to)) {
+      if (type_size(&p->tt, to) < p->target->pointer_size && op->sym != 0) {
+        op->kind = OK_RVAL;
+        op->flags = OF_RUNTIME; // not an address constant any more
+      } else if (op->sym == 0) {
+        // An absolute address back to an integer: a constant
+        op->kind = OK_CONST;
+        op->v.i = ps_wrap(p, to, op->v.u);
+        op->flags = 0;
+      }
+    }
+    if (tp && TY_UNQUAL(type_base(&p->tt, to)) == T_VOID && (op->flags & OF_NPC)) {
+      op->flags = OF_NPC;
+    }
+    op->type = to;
+  } else {
+    ps_op_rval(op, to);
+  }
+  op->loc = loc;
+}
+
+// --------------------------------------
+// Binary expressions
+
+static int ps_binary_prec(u8 k) {
+  switch (k) {
+  case TOK_STAR:
+  case TOK_SLASH:
+  case TOK_PERCENT:
+    return 10;
+  case TOK_PLUS:
+  case TOK_MINUS:
+    return 9;
+  case TOK_SHL:
+  case TOK_SHR:
+    return 8;
+  case TOK_LT:
+  case TOK_GT:
+  case TOK_LE:
+  case TOK_GE:
+    return 7;
+  case TOK_EQ:
+  case TOK_NE:
+    return 6;
+  case TOK_AMP:
+    return 5;
+  case TOK_CARET:
+    return 4;
+  case TOK_PIPE:
+    return 3;
+  case TOK_ANDAND:
+    return 2;
+  case TOK_OROR:
+    return 1;
+  default:
+    return -1;
+  }
+}
+
+static void ps_invalid_operands(Parser *p, u32 loc, const Operand *a, const Operand *b) {
+  char b1[200], b2[200];
+  ps_error(p, loc, "invalid operands to binary expression ('%s' and '%s')",
+           ps_type_str(p, a->type, b1, sizeof(b1)), ps_type_str(p, b->type, b2, sizeof(b2)));
+}
+
+static bool ps_truth(Parser *p, const Operand *op, bool *known) {
+  *known = true;
+  if (op->kind == OK_CONST) {
+    return ps_is_float_type(p, op->type) ? op->v.f != 0 : op->v.i != 0;
+  }
+  if (op->kind == OK_ADDR) {
+    if (op->sym == 0) {
+      return op->v.i != 0;
+    }
+    return true;
+  }
+  *known = false;
+  return false;
+}
+
+// Folds an integer operation; returns false when the result is not a
+// constant, as for a division by zero
+static bool ps_fold_binary(Parser *p, u8 k, TypeId t, u64 a, u64 b, i64 *out) {
+  bool sg = type_is_signed(&p->tt, t);
+  u32 bits = type_int_bits(&p->tt, t);
+  u64 r;
+  switch (k) {
+  case TOK_STAR:
+    r = a * b;
+    break;
+  case TOK_SLASH:
+  case TOK_PERCENT:
+    if (b == 0) {
+      return false;
+    }
+    if (sg) {
+      i64 x = (i64)a, y = (i64)b;
+      if (y == -1) {
+        r = k == TOK_SLASH ? (u64)0 - a : 0;
+      } else {
+        r = (u64)(k == TOK_SLASH ? x / y : x % y);
+      }
+    } else {
+      u64 mask = bits >= 64 ? UINT64_MAX : ((u64)1 << bits) - 1;
+      a &= mask;
+      b &= mask;
+      r = k == TOK_SLASH ? a / b : a % b;
+    }
+    break;
+  case TOK_PLUS:
+    r = a + b;
+    break;
+  case TOK_MINUS:
+    r = a - b;
+    break;
+  case TOK_SHL:
+    if (b >= 64) {
+      r = 0;
+    } else {
+      r = a << b;
+    }
+    break;
+  case TOK_SHR:
+    if (b >= 64) {
+      r = sg && (i64)a < 0 ? UINT64_MAX : 0;
+    } else if (sg) {
+      r = (u64)((i64)a >> b);
+    } else {
+      u64 mask = bits >= 64 ? UINT64_MAX : ((u64)1 << bits) - 1;
+      r = (a & mask) >> b;
+    }
+    break;
+  case TOK_AMP:
+    r = a & b;
+    break;
+  case TOK_CARET:
+    r = a ^ b;
+    break;
+  case TOK_PIPE:
+    r = a | b;
+    break;
+  default:
+    return false;
+  }
+  *out = ps_wrap(p, t, r);
+  return true;
+}
+
+static i64 ps_compare(Parser *p, u8 k, TypeId t, const Operand *a, const Operand *b) {
+  if (ps_is_float_type(p, t)) {
+    double x = a->v.f, y = b->v.f;
+    switch (k) {
+    case TOK_LT:
+      return x < y;
+    case TOK_GT:
+      return x > y;
+    case TOK_LE:
+      return x <= y;
+    case TOK_GE:
+      return x >= y;
+    case TOK_EQ:
+      return x == y;
+    default:
+      return x != y;
+    }
+  }
+  bool sg = type_is_signed(&p->tt, t);
+  if (sg) {
+    i64 x = a->v.i, y = b->v.i;
+    switch (k) {
+    case TOK_LT:
+      return x < y;
+    case TOK_GT:
+      return x > y;
+    case TOK_LE:
+      return x <= y;
+    case TOK_GE:
+      return x >= y;
+    case TOK_EQ:
+      return x == y;
+    default:
+      return x != y;
+    }
+  }
+  u64 x = a->v.u, y = b->v.u;
+  switch (k) {
+  case TOK_LT:
+    return x < y;
+  case TOK_GT:
+    return x > y;
+  case TOK_LE:
+    return x <= y;
+  case TOK_GE:
+    return x >= y;
+  case TOK_EQ:
+    return x == y;
+  default:
+    return x != y;
+  }
+}
+
+// Applies a binary operator to a and b, both rvalues; the result in a
+static void ps_apply_binary(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc) {
+  char t1[200];
+  u32 loc = a->loc;
+  if (a->kind == OK_ERROR || b->kind == OK_ERROR) {
+    ps_op_error(a, loc);
+    return;
+  }
+  if ((a->flags | b->flags) & OF_ANY) {
+    TypeId t = (a->flags & OF_ANY) ? b->type : a->type;
+    if (k >= TOK_LT && k <= TOK_GE) {
+      t = T_INT;
+    }
+    if (k == TOK_EQ || k == TOK_NE || k == TOK_ANDAND || k == TOK_OROR) {
+      t = T_INT;
+    }
+    ps_op_rval(a, TY_UNQUAL(t));
+    a->flags = OF_ANY;
+    a->loc = loc;
+    return;
+  }
+  TypeId ta = a->type, tb = b->type;
+  u8 ka = type_kind(&p->tt, ta), kb = type_kind(&p->tt, tb);
+  u16 rt = (a->flags | b->flags) & OF_RUNTIME;
+  bool ice = (a->flags & OF_ICE) && (b->flags & OF_ICE);
+  if (ka == TY_VECTOR || kb == TY_VECTOR) {
+    ps_op_rval(a, ka == TY_VECTOR ? ta : tb);
+    a->flags = OF_RUNTIME;
+    a->loc = loc;
+    return;
+  }
+  switch (k) {
+  case TOK_ANDAND:
+  case TOK_OROR: {
+    if (!type_is_scalar(&p->tt, ta) || !type_is_scalar(&p->tt, tb)) {
+      ps_invalid_operands(p, oploc, a, b);
+      ps_op_error(a, loc);
+      return;
+    }
+    bool ka_known, kb_known;
+    bool va = ps_truth(p, a, &ka_known), vb = ps_truth(p, b, &kb_known);
+    bool a_ice = (a->flags & OF_ICE) != 0;
+    if (ka_known && ((k == TOK_ANDAND && !va) || (k == TOK_OROR && va))) {
+      ps_op_int(a, T_INT, k == TOK_OROR, a_ice && (b->flags & OF_ICE), loc);
+      return;
+    }
+    if (ka_known && kb_known) {
+      ps_op_int(a, T_INT, vb, ice, loc);
+      return;
+    }
+    ps_op_rval(a, T_INT);
+    a->flags = rt;
+    a->loc = loc;
+    return;
+  }
+  case TOK_EQ:
+  case TOK_NE:
+  case TOK_LT:
+  case TOK_GT:
+  case TOK_LE:
+  case TOK_GE: {
+    bool pa = ka == TY_POINTER || ka == TY_NULLPTR, pb = kb == TY_POINTER || kb == TY_NULLPTR;
+    if (type_is_arith(&p->tt, ta) && type_is_arith(&p->tt, tb)) {
+      TypeId ct = type_common(&p->tt, ta, tb);
+      if (a->kind == OK_CONST && b->kind == OK_CONST && type_kind(&p->tt, ct) != TY_COMPLEX) {
+        ps_const_convert(p, a, ct);
+        ps_const_convert(p, b, ct);
+        if (a->kind == OK_CONST && b->kind == OK_CONST) {
+          ps_op_int(a, T_INT, ps_compare(p, k, ct, a, b), ice, loc);
+          return;
+        }
+      }
+      ps_op_rval(a, T_INT);
+      a->flags = rt;
+      a->loc = loc;
+      return;
+    }
+    if (pa || pb) {
+      bool ia = type_is_integer(&p->tt, ta) || type_is_integer(&p->tt, tb);
+      if ((pa && pb) || ia) {
+        // Pointer and integer comparisons are warnings
+        if (a->kind == OK_ADDR && b->kind == OK_ADDR && a->sym == b->sym) {
+          Operand x = *a, y = *b;
+          x.type = y.type = T_LONG;
+          ps_op_int(a, T_INT, ps_compare(p, k, T_LONG, &x, &y), false, loc);
+          return;
+        }
+        if ((k == TOK_EQ || k == TOK_NE) &&
+            ((a->kind == OK_ADDR && a->sym != 0 && a->sym != PS_SYM_STRING && ps_is_npc(p, b)) ||
+             (b->kind == OK_ADDR && b->sym != 0 && b->sym != PS_SYM_STRING && ps_is_npc(p, a)))) {
+          ps_op_int(a, T_INT, k == TOK_NE, false, loc);
+          return;
+        }
+        ps_op_rval(a, T_INT);
+        a->flags = rt;
+        a->loc = loc;
+        return;
+      }
+    }
+    ps_invalid_operands(p, oploc, a, b);
+    ps_op_error(a, loc);
+    return;
+  }
+  case TOK_PLUS:
+  case TOK_MINUS: {
+    bool pa = ka == TY_POINTER, pb = kb == TY_POINTER;
+    if (pa || pb) {
+      if (pa && pb) {
+        if (k == TOK_PLUS) {
+          ps_invalid_operands(p, oploc, a, b);
+          ps_op_error(a, loc);
+          return;
+        }
+        TypeId ea = TY_UNQUAL(type_base(&p->tt, ta)), eb = TY_UNQUAL(type_base(&p->tt, tb));
+        if (!type_compatible(&p->tt, ea, eb)) {
+          ps_error(p, oploc, "'%s' and '%s' are not pointers to compatible types",
+                   ps_type_str(p, ta, t1, sizeof(t1)), "pointer");
+          ps_op_error(a, loc);
+          return;
+        }
+        if (!type_is_complete(&p->tt, ea) && !type_is_void(ea) &&
+            type_kind(&p->tt, ea) != TY_FUNC) {
+          ps_error(p, oploc, "arithmetic on pointers to the incomplete type '%s'",
+                   ps_type_str(p, ea, t1, sizeof(t1)));
+          ps_op_error(a, loc);
+          return;
+        }
+        if (a->kind == OK_ADDR && b->kind == OK_ADDR && a->sym == b->sym) {
+          u64 sz = type_is_void(ea) || type_kind(&p->tt, ea) == TY_FUNC ? 1 : type_size(&p->tt, ea);
+          ps_op_int(a, p->target->ptrdiff_type, sz ? (a->v.i - b->v.i) / (i64)sz : 0, false, loc);
+          return;
+        }
+        ps_op_rval(a, p->target->ptrdiff_type);
+        a->flags = rt;
+        a->loc = loc;
+        return;
+      }
+      Operand *ptr = pa ? a : b, *n = pa ? b : a;
+      if (!type_is_integer(&p->tt, n->type) || (pb && k == TOK_MINUS)) {
+        ps_invalid_operands(p, oploc, a, b);
+        ps_op_error(a, loc);
+        return;
+      }
+      TypeId e = type_base(&p->tt, ptr->type);
+      if (!type_is_complete(&p->tt, e) && !type_is_void(e) && type_kind(&p->tt, e) != TY_FUNC) {
+        ps_error(p, oploc, "arithmetic on a pointer to an incomplete type '%s'",
+                 ps_type_str(p, e, t1, sizeof(t1)));
+        ps_op_error(a, loc);
+        return;
+      }
+      TypeId pt = ptr->type;
+      if (ptr->kind == OK_ADDR && n->kind == OK_CONST) {
+        u64 sz = type_is_void(e) || type_kind(&p->tt, e) == TY_FUNC ? 1 : type_size(&p->tt, e);
+        i64 off = ptr->v.i + (k == TOK_MINUS ? -n->v.i : n->v.i) * (i64)sz;
+        u32 sym = ptr->sym;
+        memset(a, 0, sizeof(*a));
+        a->type = pt;
+        a->kind = OK_ADDR;
+        a->sym = sym;
+        a->v.i = off;
+        a->loc = loc;
+        return;
+      }
+      ps_op_rval(a, pt);
+      a->flags = rt | OF_RUNTIME;
+      if (!(rt & OF_RUNTIME) && (ptr->kind == OK_ADDR)) {
+        a->flags = rt; // an address plus something unknown now
+        a->flags |= OF_RUNTIME;
+      }
+      a->loc = loc;
+      return;
+    }
+    goto arith;
+  }
+  case TOK_STAR:
+  case TOK_SLASH:
+  arith: {
+    if (!type_is_arith(&p->tt, ta) || !type_is_arith(&p->tt, tb)) {
+      ps_invalid_operands(p, oploc, a, b);
+      ps_op_error(a, loc);
+      return;
+    }
+    TypeId ct = type_common(&p->tt, ta, tb);
+    if (a->kind == OK_CONST && b->kind == OK_CONST && type_kind(&p->tt, ct) != TY_COMPLEX) {
+      ps_const_convert(p, a, ct);
+      ps_const_convert(p, b, ct);
+      if (a->kind == OK_CONST && b->kind == OK_CONST) {
+        if (ps_is_float_type(p, ct)) {
+          double x = a->v.f, y = b->v.f, r;
+          switch (k) {
+          case TOK_STAR:
+            r = x * y;
+            break;
+          case TOK_SLASH:
+            r = x / y;
+            break;
+          case TOK_PLUS:
+            r = x + y;
+            break;
+          default:
+            r = x - y;
+            break;
+          }
+          if (TY_UNQUAL(ct) == T_FLOAT) {
+            r = (double)(float)r;
+          }
+          memset(a, 0, sizeof(*a));
+          a->type = ct;
+          a->kind = OK_CONST;
+          a->v.f = r;
+          a->loc = loc;
+          return;
+        }
+        i64 r;
+        if (ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
+          ps_op_int(a, ct, r, ice, loc);
+          return;
+        }
+      }
+    }
+    ps_op_rval(a, ct);
+    a->flags = rt;
+    a->loc = loc;
+    return;
+  }
+  case TOK_PERCENT:
+  case TOK_SHL:
+  case TOK_SHR:
+  case TOK_AMP:
+  case TOK_CARET:
+  case TOK_PIPE: {
+    if (!type_is_integer(&p->tt, ta) || !type_is_integer(&p->tt, tb)) {
+      ps_invalid_operands(p, oploc, a, b);
+      ps_op_error(a, loc);
+      return;
+    }
+    TypeId ct = (k == TOK_SHL || k == TOK_SHR) ? type_promote(&p->tt, ta)
+                                               : type_common(&p->tt, ta, tb);
+    if (a->kind == OK_CONST && b->kind == OK_CONST) {
+      ps_const_convert(p, a, ct);
+      if (k != TOK_SHL && k != TOK_SHR) {
+        ps_const_convert(p, b, ct);
+      }
+      i64 r;
+      if (ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
+        ps_op_int(a, ct, r, ice, loc);
+        return;
+      }
+    }
+    ps_op_rval(a, ct);
+    a->flags = rt;
+    a->loc = loc;
+    return;
+  }
+  default:
+    ps_op_error(a, loc);
+    return;
+  }
+}
+
+static void ps_binary(Parser *p, Operand *op, int min_prec) {
+  ps_cast(p, op);
+  for (;;) {
+    u8 k = p->tok.kind;
+    int prec = ps_binary_prec(k);
+    if (prec < min_prec || prec < 0) {
+      return;
+    }
+    u32 oploc = p->tok.loc;
+    ps_advance(p);
+    Operand rhs;
+    ps_binary(p, &rhs, prec + 1);
+    if (op->kind != OK_ERROR) {
+      ps_rvalue(p, op);
+    }
+    if (rhs.kind != OK_ERROR) {
+      ps_rvalue(p, &rhs);
+    }
+    ps_apply_binary(p, k, op, &rhs, oploc);
+  }
+}
+
+// --------------------------------------
+// Conditional, assignment and comma expressions
+
+static void ps_cond_expr(Parser *p, Operand *op) {
+  ps_binary(p, op, 1);
+  if (!ps_is(p, TOK_QUESTION)) {
+    return;
+  }
+  u32 qloc = p->tok.loc;
+  ps_advance(p);
+  u32 loc = op->loc;
+  char b1[200], b2[200];
+  if (op->kind != OK_ERROR) {
+    ps_rvalue(p, op);
+    if (!ps_is_scalar_op(p, op)) {
+      ps_error(p, op->loc, "used type '%s' where arithmetic or pointer type is required",
+               ps_type_str(p, op->type, b1, sizeof(b1)));
+      op->kind = OK_ERROR;
+    }
+  }
+  Operand c = *op;
+  Operand a, b;
+  if (ps_is(p, TOK_COLON)) {
+    a = c; // GNU's x ?: y
+  } else {
+    ps_expr(p, &a);
+  }
+  if (!ps_accept(p, TOK_COLON)) {
+    ps_expected_after(p, "':'");
+    ps_note(p, qloc, "to match this '?'");
+    ps_op_error(op, loc);
+    return;
+  }
+  ps_cond_expr(p, &b);
+  if (c.kind == OK_ERROR || a.kind == OK_ERROR || b.kind == OK_ERROR) {
+    ps_op_error(op, loc);
+    return;
+  }
+  ps_rvalue(p, &a);
+  ps_rvalue(p, &b);
+  if ((a.flags | b.flags | c.flags) & OF_ANY) {
+    *op = (a.flags & OF_ANY) ? b : a;
+    op->flags |= OF_ANY;
+    op->loc = loc;
+    return;
+  }
+  TypeId ta = a.type, tb = b.type, rt;
+  u8 ka = type_kind(&p->tt, ta), kb = type_kind(&p->tt, tb);
+  if (type_is_arith(&p->tt, ta) && type_is_arith(&p->tt, tb)) {
+    rt = type_common(&p->tt, ta, tb);
+  } else if (type_is_void(ta) || type_is_void(tb)) {
+    rt = T_VOID;
+  } else if ((ka == TY_STRUCT || ka == TY_UNION || ka == TY_VECTOR) &&
+             type_compatible(&p->tt, ta, tb)) {
+    rt = ta;
+  } else if (ka == TY_POINTER && kb == TY_POINTER) {
+    TypeId ea = type_base(&p->tt, ta), eb = type_base(&p->tt, tb);
+    u32 q = TY_QUALS(ea) | TY_QUALS(eb);
+    if (type_is_void(ea) || type_is_void(eb)) {
+      rt = type_pointer(&p->tt, T_VOID | q);
+    } else if (type_compatible(&p->tt, TY_UNQUAL(ea), TY_UNQUAL(eb))) {
+      rt = type_pointer(&p->tt, type_composite(&p->tt, TY_UNQUAL(ea), TY_UNQUAL(eb)) | q);
+    } else {
+      rt = type_pointer(&p->tt, T_VOID); // a warning
+    }
+    // A null pointer constant on one side takes the other's type
+    if (ps_is_npc(p, &a) && !ps_is_npc(p, &b)) {
+      rt = tb;
+    } else if (ps_is_npc(p, &b) && !ps_is_npc(p, &a)) {
+      rt = ta;
+    }
+  } else if (ka == TY_POINTER && (type_is_integer(&p->tt, tb) || kb == TY_NULLPTR)) {
+    rt = ta; // an integer that is not a null pointer constant warns
+  } else if (kb == TY_POINTER && (type_is_integer(&p->tt, ta) || ka == TY_NULLPTR)) {
+    rt = tb;
+  } else if (ka == TY_NULLPTR && kb == TY_NULLPTR) {
+    rt = T_NULLPTR;
+  } else {
+    ps_error(p, qloc, "incompatible operand types ('%s' and '%s')",
+             ps_type_str(p, ta, b1, sizeof(b1)), ps_type_str(p, tb, b2, sizeof(b2)));
+    ps_op_error(op, loc);
+    return;
+  }
+  bool known;
+  bool v = ps_truth(p, &c, &known);
+  if (known) {
+    Operand chosen = v ? a : b;
+    Operand other = v ? b : a;
+    if (chosen.kind == OK_CONST && type_is_arith(&p->tt, rt)) {
+      ps_const_convert(p, &chosen, rt);
+      chosen.flags = (u16)(((c.flags & OF_ICE) && (chosen.flags & OF_ICE) &&
+                            (other.kind == OK_CONST && (other.flags & OF_ICE)))
+                               ? OF_ICE
+                               : 0);
+      chosen.loc = loc;
+      *op = chosen;
+      return;
+    }
+    if (chosen.kind == OK_ADDR) {
+      chosen.type = rt;
+      chosen.flags &= (u16)~OF_NPC;
+      chosen.loc = loc;
+      *op = chosen;
+      return;
+    }
+  }
+  memset(op, 0, sizeof(*op));
+  op->type = TY_UNQUAL(rt);
+  op->kind = OK_RVAL;
+  op->flags = (a.flags | b.flags | c.flags) & OF_RUNTIME;
+  op->loc = loc;
+}
+
+static bool ps_is_assign_op(u8 k) {
+  switch (k) {
+  case TOK_ASSIGN:
+  case TOK_MUL_ASSIGN:
+  case TOK_DIV_ASSIGN:
+  case TOK_MOD_ASSIGN:
+  case TOK_ADD_ASSIGN:
+  case TOK_SUB_ASSIGN:
+  case TOK_SHL_ASSIGN:
+  case TOK_SHR_ASSIGN:
+  case TOK_AND_ASSIGN:
+  case TOK_XOR_ASSIGN:
+  case TOK_OR_ASSIGN:
+    return true;
+  default:
+    return false;
+  }
+}
+
+static u8 ps_assign_binop(u8 k) {
+  switch (k) {
+  case TOK_MUL_ASSIGN:
+    return TOK_STAR;
+  case TOK_DIV_ASSIGN:
+    return TOK_SLASH;
+  case TOK_MOD_ASSIGN:
+    return TOK_PERCENT;
+  case TOK_ADD_ASSIGN:
+    return TOK_PLUS;
+  case TOK_SUB_ASSIGN:
+    return TOK_MINUS;
+  case TOK_SHL_ASSIGN:
+    return TOK_SHL;
+  case TOK_SHR_ASSIGN:
+    return TOK_SHR;
+  case TOK_AND_ASSIGN:
+    return TOK_AMP;
+  case TOK_XOR_ASSIGN:
+    return TOK_CARET;
+  default:
+    return TOK_PIPE;
+  }
+}
+
+static void ps_assign(Parser *p, Operand *op) {
+  ps_cond_expr(p, op);
+  u8 k = p->tok.kind;
+  if (!ps_is_assign_op(k)) {
+    return;
+  }
+  u32 oploc = p->tok.loc;
+  ps_advance(p);
+  Operand rhs;
+  ps_assign(p, &rhs);
+  u32 loc = op->loc;
+  if (op->kind == OK_ERROR) {
+    ps_op_error(op, loc);
+    return;
+  }
+  bool ok = ps_check_modifiable(p, op, oploc);
+  if (!ok || rhs.kind == OK_ERROR) {
+    ps_op_error(op, loc);
+    return;
+  }
+  TypeId lt = TY_UNQUAL(op->type);
+  ps_rvalue(p, &rhs);
+  if (op->flags & OF_ANY) {
+    ps_op_rval(op, lt);
+    op->flags = OF_RUNTIME | OF_ANY;
+    op->loc = loc;
+    return;
+  }
+  if (k == TOK_ASSIGN) {
+    rhs.loc = rhs.loc; // Clang reports conversion errors at the operator
+    Operand r = rhs;
+    r.loc = oploc;
+    ps_convert(p, &r, lt, CV_ASSIGN);
+  } else {
+    Operand l = *op;
+    ps_rvalue(p, &l);
+    ps_apply_binary(p, ps_assign_binop(k), &l, &rhs, oploc);
+    if (l.kind != OK_ERROR && type_is_pointer(&p->tt, lt) == false &&
+        type_is_pointer(&p->tt, l.type)) {
+      // int += pointer
+      l.loc = oploc;
+      ps_convert(p, &l, lt, CV_ASSIGN);
+    }
+  }
+  ps_op_rval(op, lt);
+  op->flags = OF_RUNTIME;
+  op->loc = loc;
+}
+
+static void ps_expr(Parser *p, Operand *op) {
+  ps_assign(p, op);
+  while (ps_is(p, TOK_COMMA)) {
+    ps_advance(p);
+    Operand r;
+    ps_assign(p, &r);
+    u32 loc = op->loc;
+    bool bad = op->kind == OK_ERROR;
+    *op = r;
+    if (!bad && op->kind != OK_ERROR) {
+      ps_rvalue(p, op);
+      // A comma expression is never a constant expression in C, but it
+      // folds
+      if (op->kind == OK_CONST) {
+        op->flags &= (u16)~OF_ICE;
+      }
+    } else if (bad) {
+      ps_op_error(op, loc);
+    }
+    op->loc = loc;
+  }
+}
+
+// ({ ... }): a GNU statement expression
+static void ps_stmt_expr(Parser *p, Operand *op) {
+  u32 loc = p->tok.loc;
+  ps_advance(p); // (
+  if (!p->in_fn) {
+    ps_error(p, loc, "statement expression not allowed at file scope");
+    ps_skip_until(p, SKIP_RPAREN, true);
+    ps_op_error(op, loc);
+    return;
+  }
+  p->stmt_expr_depth++;
+  p->stmt_expr_last.kind = OK_ERROR;
+  ps_op_rval(&p->stmt_expr_last, T_VOID);
+  ps_compound_stmt(p, true);
+  p->stmt_expr_depth--;
+  *op = p->stmt_expr_last;
+  if (op->kind == OK_LVAL) {
+    ps_rvalue(p, op);
+  }
+  op->flags |= OF_RUNTIME;
+  op->loc = loc;
+  if (!ps_accept(p, TOK_RPAREN)) {
+    ps_expected_after(p, "')'");
+    ps_note(p, loc, "to match this '('");
+  }
+}
+
+// --------------------------------------
+// Statements
+
+static void ps_statement(Parser *p);
+
+// Checks a controlling expression: if, while, do, for and ?:
+static void ps_condition(Parser *p, Operand *op) {
+  if (op->kind == OK_ERROR) {
+    return;
+  }
+  ps_rvalue(p, op);
+  if (!ps_is_scalar_op(p, op) && type_kind(&p->tt, op->type) != TY_VECTOR) {
+    char b[200];
+    ps_error(p, op->loc, "statement requires expression of scalar type ('%s' invalid)",
+             ps_type_str(p, op->type, b, sizeof(b)));
+  }
+}
+
+// ( expression ) after if, while, switch
+static bool ps_paren_cond(Parser *p, Operand *op, const char *after) {
+  if (!ps_is(p, TOK_LPAREN)) {
+    char what[64];
+    snprintf(what, sizeof(what), "'(' after '%s'", after);
+    ps_expected_after(p, what);
+    ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+    ps_accept(p, TOK_SEMI);
+    return false;
+  }
+  u32 lp = p->tok.loc;
+  ps_advance(p);
+  ps_expr(p, op);
+  if (!ps_accept(p, TOK_RPAREN)) {
+    if (op->kind != OK_ERROR) {
+      ps_expected_after(p, "')'");
+      ps_note(p, lp, "to match this '('");
+    }
+    ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI | SKIP_LBRACE, false);
+    if (!ps_accept(p, TOK_RPAREN)) {
+      if (ps_is(p, TOK_SEMI)) {
+        ps_advance(p);
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Whether the statement starting here is a declaration
+static bool ps_starts_decl_stmt(Parser *p) {
+  if (ps_is(p, TOK_IDENT)) {
+    const PPToken *n = ps_peek(p, 1);
+    if (n->kind == TOK_COLON) {
+      return false; // a label
+    }
+    // In a block, a name that is not a type starts an expression, even
+    // followed by another name
+    return ps_is_typedef_name(p, p->tok.payload);
+  }
+  if (ps_is_kw(p, ID___EXTENSION__)) {
+    const PPToken *n = ps_peek(p, 1);
+    PPToken save = p->tok;
+    p->tok = *n;
+    bool r = ps_starts_decl_stmt(p);
+    p->tok = save;
+    return r;
+  }
+  if (ps_is_kw(p, ID__STATIC_ASSERT)) {
+    return true;
+  }
+  return ps_starts_specs(p);
+}
+
+static void ps_expr_stmt(Parser *p) {
+  Operand op;
+  ps_expr(p, &op);
+  if (op.kind == OK_ERROR) {
+    // Clang skips the rest without another error
+    if (!ps_is(p, TOK_SEMI)) {
+      ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+    }
+    ps_accept(p, TOK_SEMI);
+    if (p->stmt_expr_depth > 0) {
+      ps_op_error(&p->stmt_expr_last, op.loc);
+    }
+    return;
+  }
+  if (p->stmt_expr_depth > 0) {
+    p->stmt_expr_last = op;
+  }
+  if (!ps_accept(p, TOK_SEMI)) {
+    ps_expected_after(p, "';' after expression");
+    // Clang drops tokens up to the end of the statement only when the
+    // next cannot start one
+  }
+}
+
+static void ps_switch_stmt(Parser *p) {
+  ps_advance(p);
+  Operand op;
+  if (!ps_paren_cond(p, &op, "switch")) {
+    return;
+  }
+  TypeId t = T_INT;
+  bool bad = op.kind == OK_ERROR;
+  if (!bad) {
+    ps_rvalue(p, &op);
+    if (op.flags & OF_ANY) {
+    } else if (!type_is_integer(&p->tt, op.type)) {
+      char b[200];
+      ps_error(p, op.loc, "statement requires expression of integer type ('%s' invalid)",
+               ps_type_str(p, op.type, b, sizeof(b)));
+      bad = true;
+    } else {
+      t = type_promote(&p->tt, op.type);
+    }
+  }
+  SwitchCtx sc = {.start = (u32)(p->cases.len / 16), .has_default = false, .type = t};
+  BufAppend(&p->switches, &sc, sizeof(sc));
+  p->breaks++;
+  ps_scope_push(p, 0);
+  ps_statement(p);
+  ps_scope_pop(p);
+  p->breaks--;
+  p->switches.len -= sizeof(SwitchCtx);
+  p->cases.len = (u64)sc.start * 16;
+}
+
+static SwitchCtx *ps_switch_top(Parser *p) {
+  if (p->switches.len == 0) {
+    return NULL;
+  }
+  return (SwitchCtx *)(void *)(p->switches.data + p->switches.len - sizeof(SwitchCtx));
+}
+
+static bool ps_case_value(Parser *p, SwitchCtx *sc, i64 *v) {
+  Operand op;
+  u32 loc = p->tok.loc;
+  ps_cond_expr(p, &op);
+  if (op.kind == OK_ERROR) {
+    return false;
+  }
+  ps_rvalue(p, &op);
+  if (op.flags & OF_ANY) {
+    *v = 0;
+    return false;
+  }
+  if (!type_is_integer(&p->tt, op.type) || !ps_fold_int(p, &op, v)) {
+    ps_error(p, loc, "expression is not an integer constant expression");
+    return false;
+  }
+  if (sc != NULL) {
+    Operand c = op;
+    ps_const_convert(p, &c, sc->type);
+    *v = c.v.i;
+  }
+  return true;
+}
+
+static void ps_case_stmt(Parser *p) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  SwitchCtx *sc = ps_switch_top(p);
+  i64 lo = 0, hi = 0;
+  bool ok = ps_case_value(p, sc, &lo);
+  hi = lo;
+  if (ps_accept(p, TOK_ELLIPSIS)) {
+    ok = ps_case_value(p, sc, &hi) && ok;
+  }
+  if (!ps_accept(p, TOK_COLON)) {
+    ps_expected_after(p, "':' after 'case'");
+  }
+  if (sc == NULL) {
+    ps_error(p, loc, "'case' statement not in switch statement");
+  } else if (ok) {
+    i64 *cases = (i64 *)(void *)p->cases.data;
+    u32 n = (u32)(p->cases.len / 16);
+    bool sg = type_is_signed(&p->tt, sc->type);
+    for (u32 k = sc->start; k < n; k++) {
+      i64 a = cases[2 * k], b = cases[2 * k + 1];
+      bool overlap = sg ? !(hi < a || lo > b) : !((u64)hi < (u64)a || (u64)lo > (u64)b);
+      if (overlap) {
+        char num[32];
+        i64 dup = sg ? (lo > a ? lo : a) : ((u64)lo > (u64)a ? lo : a);
+        if (sg) {
+          snprintf(num, sizeof(num), "%lld", (long long)dup);
+        } else {
+          snprintf(num, sizeof(num), "%llu", (unsigned long long)dup);
+        }
+        ps_error(p, loc, "duplicate case value '%s'", num);
+        break;
+      }
+    }
+    i64 pair[2] = {lo, hi};
+    BufAppend(&p->cases, pair, sizeof(pair));
+  }
+  if (ps_is(p, TOK_RBRACE)) {
+    return; // a label at the end of a block: a C23 extension
+  }
+  ps_statement(p);
+}
+
+static void ps_label_def(Parser *p, u32 name, u32 loc) {
+  Label *l = &p->labels[name];
+  if (l->defined) {
+    ps_error(p, loc, "redefinition of label '%.*s'", PS_NAME(p, name));
+    ps_note(p, l->loc, "previous definition is here");
+    return;
+  }
+  if (!l->used) {
+    BufAppend(&p->label_ids, &name, sizeof(name));
+  }
+  l->defined = true;
+  l->loc = loc;
+}
+
+// A use of a label, by goto or asm goto
+static void ps_use_label(Parser *p) {
+  u32 name = p->tok.payload;
+  Label *l = &p->labels[name];
+  if (!l->defined && !l->used) {
+    l->loc = p->tok.loc;
+    BufAppend(&p->label_ids, &name, sizeof(name));
+  }
+  l->used = true;
+  ps_advance(p);
+}
+
+// One of an asm statement's operand lists: [name] "constraint" (expr), ...
+// Returns false after an error, which ends the statement as in Clang.
+static bool ps_asm_operands(Parser *p) {
+  if (ps_is(p, TOK_COLON) || ps_is(p, TOK_SCOPE) || ps_is(p, TOK_RPAREN)) {
+    return true; // empty
+  }
+  for (;;) {
+    if (ps_accept(p, TOK_LBRACKET)) {
+      if (!ps_is(p, TOK_IDENT)) {
+        ps_expected(p, "identifier");
+        return false;
+      }
+      ps_advance(p);
+      if (!ps_expect(p, TOK_RBRACKET)) {
+        return false;
+      }
+    }
+    if (!ps_is(p, TOK_STRING)) {
+      ps_error(p, p->tok.loc, "expected string literal in 'asm'");
+      return false;
+    }
+    while (ps_is(p, TOK_STRING)) {
+      ps_advance(p);
+    }
+    u32 lp = p->tok.loc;
+    if (!ps_accept(p, TOK_LPAREN)) {
+      ps_error(p, p->tok.loc, "expected '(' after 'asm operand'");
+      return false;
+    }
+    Operand e;
+    ps_expr(p, &e);
+    if (!ps_accept(p, TOK_RPAREN)) {
+      if (e.kind != OK_ERROR) {
+        ps_error(p, p->tok.loc, "expected ')'");
+        ps_note(p, lp, "to match this '('");
+      }
+      return false;
+    }
+    if (e.kind == OK_ERROR) {
+      return false;
+    }
+    if (!ps_accept(p, TOK_COMMA)) {
+      return true;
+    }
+  }
+}
+
+static void ps_asm_stmt(Parser *p) {
+  ps_advance(p);
+  bool is_goto = false;
+  while (ps_is_kw(p, ID_VOLATILE) || ps_is_kw(p, ID_INLINE) || ps_is_kw(p, ID_GOTO)) {
+    is_goto |= ps_is_kw(p, ID_GOTO);
+    ps_advance(p);
+  }
+  u32 lp = p->tok.loc;
+  if (!ps_expect(p, TOK_LPAREN)) {
+    ps_skip_until(p, SKIP_SEMI, true);
+    return;
+  }
+  bool ok = true;
+  if (!ps_is(p, TOK_STRING)) {
+    ps_error(p, p->tok.loc, "expected string literal in 'asm'");
+    ok = false;
+  }
+  while (ps_is(p, TOK_STRING)) {
+    ps_advance(p);
+  }
+  // Outputs, inputs, clobbers, labels, each after a colon
+  for (u32 section = 0; ok && section < 4; section++) {
+    if (ps_is(p, TOK_SCOPE)) {
+      section++; // '::' is two colons, the first with an empty list
+      ps_advance(p);
+    } else if (!ps_accept(p, TOK_COLON)) {
+      break;
+    }
+    if (section < 2) {
+      ok = ps_asm_operands(p);
+    } else if (section == 2) {
+      while (ps_is(p, TOK_STRING)) {
+        while (ps_is(p, TOK_STRING)) {
+          ps_advance(p);
+        }
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+      }
+    } else if (is_goto) {
+      while (ps_is(p, TOK_IDENT)) {
+        ps_use_label(p);
+        if (!ps_accept(p, TOK_COMMA)) {
+          break;
+        }
+      }
+    }
+  }
+  if (ok && !ps_accept(p, TOK_RPAREN)) {
+    ps_error(p, p->tok.loc, "expected ')'");
+    ps_note(p, lp, "to match this '('");
+    ok = false;
+  }
+  if (!ok) {
+    ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
+    ps_accept(p, TOK_RPAREN);
+    ps_accept(p, TOK_SEMI);
+    return;
+  }
+  if (!ps_accept(p, TOK_SEMI)) {
+    ps_expected_after(p, "';' after asm statement");
+  }
+}
+
+static void ps_return_stmt(Parser *p) {
+  u32 loc = p->tok.loc;
+  ps_advance(p);
+  if (p->in_block) {
+    if (!ps_is(p, TOK_SEMI)) {
+      Operand e;
+      ps_expr(p, &e);
+    }
+    if (!ps_accept(p, TOK_SEMI)) {
+      ps_expected_after(p, "';' after return statement");
+    }
+    return;
+  }
+  TypeId ret = p->fn_ret;
+  const Decl *fd = p->fn_decl ? ps_decl(p, p->fn_decl) : NULL;
+  if (ps_is(p, TOK_SEMI)) {
+    if (!type_is_void(ret) && fd != NULL) {
+      ps_error(p, loc, "non-void function '%.*s' should return a value", PS_NAME(p, fd->name));
+    }
+    ps_advance(p);
+    return;
+  }
+  Operand op;
+  ps_expr(p, &op);
+  if (op.kind != OK_ERROR) {
+    ps_rvalue(p, &op);
+    if (type_is_void(ret)) {
+      if (!type_is_void(op.type) && !(op.flags & OF_ANY) && fd != NULL) {
+        ps_error(p, loc, "void function '%.*s' should not return a value", PS_NAME(p, fd->name));
+      }
+    } else if (type_is_void(op.type) && !(op.flags & OF_ANY)) {
+      if (fd != NULL) {
+        ps_error(p, loc, "non-void function '%.*s' should return a value", PS_NAME(p, fd->name));
+      }
+    } else {
+      ps_convert(p, &op, ret, CV_RETURN);
+    }
+  } else if (!ps_is(p, TOK_SEMI)) {
+    ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+    ps_accept(p, TOK_SEMI);
+    return;
+  }
+  if (!ps_accept(p, TOK_SEMI)) {
+    ps_expected_after(p, "';' after return statement");
+  }
+}
+
+static void ps_for_stmt(Parser *p) {
+  ps_advance(p);
+  if (!ps_is(p, TOK_LPAREN)) {
+    ps_expected_after(p, "'(' after 'for'");
+    ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+    ps_accept(p, TOK_SEMI);
+    return;
+  }
+  u32 lp = p->tok.loc;
+  ps_advance(p);
+  ps_scope_push(p, 0);
+  if (ps_accept(p, TOK_SEMI)) {
+  } else if (ps_starts_decl_stmt(p)) {
+    ps_declaration(p, false);
+  } else {
+    Operand init;
+    ps_expr(p, &init);
+    if (!ps_accept(p, TOK_SEMI)) {
+      if (init.kind != OK_ERROR) {
+        ps_expected_after(p, "';' in 'for' statement specifier");
+      }
+      ps_skip_until(p, SKIP_SEMI | SKIP_RPAREN, false);
+      ps_accept(p, TOK_SEMI);
+    }
+  }
+  if (!ps_is(p, TOK_SEMI)) {
+    Operand c;
+    ps_expr(p, &c);
+    ps_condition(p, &c);
+  }
+  if (!ps_accept(p, TOK_SEMI)) {
+    ps_expected_after(p, "';' in 'for' statement specifier");
+    ps_skip_until(p, SKIP_SEMI | SKIP_RPAREN, false);
+    ps_accept(p, TOK_SEMI);
+  }
+  if (!ps_is(p, TOK_RPAREN)) {
+    Operand inc;
+    ps_expr(p, &inc);
+  }
+  if (!ps_accept(p, TOK_RPAREN)) {
+    ps_expected_after(p, "')'");
+    ps_note(p, lp, "to match this '('");
+    ps_skip_until(p, SKIP_RPAREN | SKIP_LBRACE | SKIP_SEMI, false);
+    ps_accept(p, TOK_RPAREN);
+  }
+  p->loops++;
+  p->breaks++;
+  ps_scope_push(p, 0);
+  ps_statement(p);
+  ps_scope_pop(p);
+  p->loops--;
+  p->breaks--;
+  ps_scope_pop(p);
+}
+
+// A statement that starts with a name nothing declares: Clang tries a typo
+// correction first, with what it looks for depending on the next token, and
+// reads the statement as if the name were what it found
+static void ps_stmt_typo(Parser *p) {
+  if (!ps_is(p, TOK_IDENT) || ps_lookup(p, p->tok.payload) != 0) {
+    return;
+  }
+  u8 next = ps_peek(p, 1)->kind;
+  if (next == TOK_COLON || next == TOK_LPAREN) {
+    return; // a label, or a call that declares the function
+  }
+  u32 name = p->tok.payload;
+  u8 tk;
+  if (ps_tag_name_kind(p, name, &tk)) {
+    return;
+  }
+  bool types = next == TOK_LBRACKET || next == TOK_IDENT || next == TOK_STAR ||
+               next == TOK_AMP || next == TOK_LT;
+  bool expr = next == TOK_IDENT || next == TOK_ARROW || next == TOK_DOT;
+  bool rest = next == TOK_SEMI || next == TOK_IDENT || next == TOK_LBRACE;
+  u32 flags = TY_VALUES | (types ? TY_TYPES | TY_KW_TYPES : 0) | (expr ? TY_KW_EXPR : 0) |
+              (rest ? TY_KW_REST : 0) | (next == TOK_ASSIGN ? TY_VARS_ONLY : 0);
+  u32 td, kw;
+  if (!ps_typo(p, name, p->tok.loc, flags, &td, &kw)) {
+    return;
+  }
+  const char *fix = (const char *)ps_typo_name(p, td, kw);
+  if (td != 0 && ps_decl(p, td)->kind == DK_TYPEDEF) {
+    ps_error(p, p->tok.loc, "unknown type name '%.*s'; did you mean '%s'?", PS_NAME(p, name), fix);
+  } else {
+    ps_error(p, p->tok.loc, "use of undeclared identifier '%.*s'; did you mean '%s'?",
+             PS_NAME(p, name), fix);
+  }
+  if (td != 0) {
+    p->tok.payload = ps_decl(p, td)->name;
+  } else {
+    ps_become_kw(p, kw);
+  }
+}
+
+static void ps_statement(Parser *p) {
+  if (p->stop) {
+    return;
+  }
+  ps_stmt_typo(p);
+  u32 loc = p->tok.loc;
+  switch (p->tok.kind) {
+  case TOK_LBRACE:
+    ps_compound_stmt(p, true);
+    return;
+  case TOK_SEMI:
+    ps_advance(p);
+    return;
+  case TOK_IDENT:
+    if (ps_peek(p, 1)->kind == TOK_COLON) {
+      u32 name = p->tok.payload;
+      ps_advance(p);
+      ps_advance(p);
+      ps_label_def(p, name, loc);
+      Attrs a = {0};
+      ps_attributes(p, &a);
+      if (ps_is(p, TOK_RBRACE)) {
+        return; // a C23 extension
+      }
+      if (ps_starts_decl_stmt(p)) {
+        ps_declaration(p, false); // a C23 extension
+        return;
+      }
+      ps_statement(p);
+      return;
+    }
+    break;
+  case PS_TOK_KW:
+    switch (p->tok.aux) {
+    case ID_IF: {
+      ps_advance(p);
+      Operand c;
+      if (!ps_paren_cond(p, &c, "if")) {
+        return;
+      }
+      ps_condition(p, &c);
+      ps_scope_push(p, 0);
+      ps_statement(p);
+      ps_scope_pop(p);
+      if (ps_accept_kw(p, ID_ELSE)) {
+        ps_scope_push(p, 0);
+        ps_statement(p);
+        ps_scope_pop(p);
+      }
+      return;
+    }
+    case ID_WHILE: {
+      ps_advance(p);
+      Operand c;
+      if (!ps_paren_cond(p, &c, "while")) {
+        return;
+      }
+      ps_condition(p, &c);
+      p->loops++;
+      p->breaks++;
+      ps_scope_push(p, 0);
+      ps_statement(p);
+      ps_scope_pop(p);
+      p->loops--;
+      p->breaks--;
+      return;
+    }
+    case ID_DO: {
+      ps_advance(p);
+      p->loops++;
+      p->breaks++;
+      ps_scope_push(p, 0);
+      ps_statement(p);
+      ps_scope_pop(p);
+      p->loops--;
+      p->breaks--;
+      if (!ps_accept_kw(p, ID_WHILE)) {
+        ps_expected(p, "'while' in do/while loop");
+        ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+        ps_accept(p, TOK_SEMI);
+        return;
+      }
+      Operand c;
+      if (!ps_paren_cond(p, &c, "while")) {
+        return;
+      }
+      ps_condition(p, &c);
+      if (!ps_accept(p, TOK_SEMI)) {
+        ps_expected_after(p, "';' after do/while statement");
+      }
+      return;
+    }
+    case ID_FOR:
+      ps_for_stmt(p);
+      return;
+    case ID_SWITCH:
+      ps_switch_stmt(p);
+      return;
+    case ID_CASE:
+      ps_case_stmt(p);
+      return;
+    case ID_DEFAULT: {
+      ps_advance(p);
+      if (!ps_accept(p, TOK_COLON)) {
+        ps_expected_after(p, "':' after 'default'");
+      }
+      SwitchCtx *sc = ps_switch_top(p);
+      if (sc == NULL) {
+        ps_error(p, loc, "'default' statement not in switch statement");
+      } else if (sc->has_default) {
+        ps_error(p, loc, "multiple default labels in one switch");
+      } else {
+        sc->has_default = true;
+      }
+      if (ps_is(p, TOK_RBRACE)) {
+        return;
+      }
+      ps_statement(p);
+      return;
+    }
+    case ID_GOTO: {
+      ps_advance(p);
+      if (ps_accept(p, TOK_STAR)) {
+        Operand e;
+        ps_expr(p, &e);
+      } else if (ps_is(p, TOK_IDENT)) {
+        ps_use_label(p);
+      } else {
+        ps_expected(p, "identifier");
+        ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
+        ps_accept(p, TOK_SEMI);
+        return;
+      }
+      if (!ps_accept(p, TOK_SEMI)) {
+        ps_expected_after(p, "';' after goto statement");
+      }
+      return;
+    }
+    case ID_CONTINUE:
+      ps_advance(p);
+      if (p->loops == 0) {
+        ps_error(p, loc, "'continue' statement not in loop statement");
+      }
+      if (!ps_accept(p, TOK_SEMI)) {
+        ps_expected_after(p, "';' after continue statement");
+      }
+      return;
+    case ID_BREAK:
+      ps_advance(p);
+      if (p->breaks == 0) {
+        ps_error(p, loc, "'break' statement not in loop or switch statement");
+      }
+      if (!ps_accept(p, TOK_SEMI)) {
+        ps_expected_after(p, "';' after break statement");
+      }
+      return;
+    case ID_RETURN:
+      ps_return_stmt(p);
+      return;
+    case ID_ASM:
+      ps_asm_stmt(p);
+      return;
+    case ID___LABEL__:
+      ps_advance(p);
+      ps_skip_until(p, SKIP_SEMI, true);
+      return;
+    case ID_ELSE:
+      ps_error(p, loc, "expected expression");
+      ps_advance(p);
+      return;
+    default:
+      break;
+    }
+    break;
+  default:
+    break;
+  }
+  if (ps_starts_decl_stmt(p)) {
+    ps_declaration(p, false);
+    return;
+  }
+  ps_expr_stmt(p);
+}
+
+static void ps_compound_stmt(Parser *p, bool new_scope) {
+  u32 lb = p->tok.loc;
+  ps_advance(p); // {
+  if (new_scope) {
+    ps_scope_push(p, 0);
+  }
+  while (!ps_is(p, TOK_RBRACE) && !ps_is(p, PP_TOK_EOF) && !p->stop) {
+    ps_stmt_typo(p);
+    if (ps_starts_decl_stmt(p)) {
+      // Not a label: ps_starts_decl_stmt says no to an identifier and :
+      ps_declaration(p, false);
+      if (p->stmt_expr_depth > 0) {
+        ps_op_rval(&p->stmt_expr_last, T_VOID);
+      }
+    } else {
+      if (p->stmt_expr_depth > 0) {
+        ps_op_rval(&p->stmt_expr_last, T_VOID);
+        p->stmt_expr_last.flags = 0;
+      }
+      ps_statement(p);
+    }
+  }
+  if (new_scope) {
+    ps_scope_pop(p);
+  }
+  if (!ps_accept(p, TOK_RBRACE)) {
+    if (!p->stop) {
+      ps_expected(p, "'}'");
+      ps_note(p, lb, "to match this '{'");
+    }
+  }
+}
+
+// --------------------------------------
+// Translation units
+
+static struct {
+  PlatformMutex mutex;
+  Parser *free[256];
+  u32 count;
+} ps_pool;
+
+static void ps_global_init(void) { platform_mutex_init(&ps_pool.mutex); }
+
+static Parser *ps_acquire(void) {
+  platform_mutex_lock(&ps_pool.mutex);
+  Parser *p = ps_pool.count > 0 ? ps_pool.free[--ps_pool.count] : NULL;
+  platform_mutex_unlock(&ps_pool.mutex);
+  if (p != NULL) {
+    return p;
+  }
+  p = calloc(1, sizeof(Parser));
+  if (p == NULL) {
+    return NULL;
+  }
+  u64 names = (u64)IDENT_MAX * sizeof(u32);
+  u64 labels = (u64)IDENT_MAX * sizeof(Label);
+  p->ord = platform_reserve(names);
+  p->tags = platform_reserve(names);
+  p->labels = platform_reserve(labels);
+  if (p->ord == NULL || p->tags == NULL || p->labels == NULL ||
+      !platform_commit(p->ord, names) || !platform_commit(p->tags, names) ||
+      !platform_commit(p->labels, labels)) {
+    return NULL;
+  }
+  Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
+                 &p->label_ids, &p->params, &p->derivs, &p->drafts,
+                 &p->cases,  &p->switches, &p->strings, &p->scratch,
+                 &p->builtin_names, &p->implicits};
+  for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
+    BufInit(bufs[i], PS_BUF_RESERVE);
+  }
+  types_init(&p->tt, &TARGET_ARM64_DARWIN);
+  p->batch = calloc(PS_BATCH, sizeof(PPToken));
+  return p;
+}
+
+static void ps_release(Parser *p) {
+  platform_mutex_lock(&ps_pool.mutex);
+  if (ps_pool.count < LEX_COUNT(ps_pool.free)) {
+    ps_pool.free[ps_pool.count++] = p;
+  }
+  platform_mutex_unlock(&ps_pool.mutex);
+}
+
+// Clears the name tables for the next unit
+static void ps_unit_end(Parser *p) {
+  while (p->scopes.len > 0) {
+    ps_scope_pop(p);
+  }
+  const Undo *u = (const Undo *)(void *)p->undo.data;
+  for (u32 k = (u32)(p->undo.len / sizeof(Undo)); k-- > 0;) {
+    u32 *table = u[k].ns == 0 ? p->ord : p->tags;
+    table[u[k].name] = 0;
+  }
+  const u32 *bn = (const u32 *)(void *)p->builtin_names.data;
+  for (u32 k = 0; k < (u32)(p->builtin_names.len / 4); k++) {
+    p->ord[bn[k]] = 0;
+  }
+  ps_resolve_labels(p);
+}
+
+// Tentative definitions whose types were never completed
+static void ps_check_tentative(Parser *p) {
+  u32 n = (u32)(p->decls.len / sizeof(Decl));
+  char b[200];
+  for (u32 k = 1; k < n; k++) {
+    Decl *d = ps_decl(p, k);
+    if ((d->flags & DF_TENTATIVE) && !(d->flags & DF_DEFINED) &&
+        !type_is_complete(&p->tt, d->type) && p->ord[d->name] == k) {
+      ps_error(p, d->loc, "tentative definition has type '%s' that is never completed",
+               ps_type_str(p, d->type, b, sizeof(b)));
+    }
+  }
+}
+
+// The typedefs Clang declares before any source
+static void ps_builtin_typedef(Parser *p, u32 id, TypeId t) {
+  Decl d = {.name = id, .type = t, .kind = DK_TYPEDEF, .depth = 0};
+  ps_bind(p, 0, id, ps_new_decl(p, d));
+}
+
+static void ps_builtin_typedefs(Parser *p) {
+  ps_builtin_typedef(p, ID___BUILTIN_VA_LIST, type_pointer(&p->tt, T_CHAR));
+  ps_builtin_typedef(p, ID___BUILTIN_MS_VA_LIST, type_pointer(&p->tt, T_CHAR));
+  ps_builtin_typedef(p, ID___INT128_T, T_INT128);
+  ps_builtin_typedef(p, ID___UINT128_T, T_UINT128);
+}
+
+// Parses and checks the unit pp is set up for. Diagnostics go to pp->diag.
+static void ps_unit(Parser *p, PP *pp, bool timed) {
+  p->pp = pp;
+  p->timed = timed;
+  p->pp_ns = 0;
+  p->batch_pos = p->batch_len = 0;
+  p->batch_eof = false;
+  p->last_dropped = false;
+  p->target = &TARGET_ARM64_DARWIN;
+  p->idents = pp->idents;
+  p->dialect = pp->opt->dialect;
+  lex_keywords(p->dialect, &p->kw);
+  p->lits = lit_config(p->dialect);
+  types_reset(&p->tt);
+  Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
+                 &p->label_ids, &p->params, &p->derivs, &p->drafts,
+                 &p->cases,  &p->switches, &p->strings, &p->scratch,
+                 &p->builtin_names, &p->implicits};
+  for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
+    BufReset(bufs[i]);
+  }
+  Decl none = {0};
+  ps_new_decl(p, none);
+  TagBind tnone = {0};
+  BufAppend(&p->tagbs, &tnone, sizeof(tnone));
+  p->look_head = p->look_count = 0;
+  p->stop = false;
+  p->errors = 0;
+  p->depth = 0;
+  p->fn_ret = T_INT;
+  p->fn_decl = 0;
+  p->in_fn = false;
+  p->in_block = false;
+  p->loops = p->breaks = 0;
+  p->pack = 0;
+  p->pack_depth = 0;
+  p->stmt_expr_depth = 0;
+  p->maybe_cast = false;
+  p->typos = 0;
+  p->typo_failed = UINT32_MAX;
+  memset(&p->prev, 0, sizeof(p->prev));
+  p->prev.kind = PP_TOK_EOF;
+  ps_builtin_typedefs(p);
+  ps_fetch(p, &p->tok);
+  while (!ps_is(p, PP_TOK_EOF) && !p->stop) {
+    u32 loc = p->tok.loc;
+    if (ps_accept(p, TOK_SEMI)) {
+      continue; // an extra ;, which Clang warns about
+    }
+    if (ps_is(p, TOK_RBRACE)) {
+      ps_error(p, loc, "extraneous closing brace ('}')");
+      ps_advance(p);
+      continue;
+    }
+    if (ps_is_kw(p, ID_ASM)) {
+      ps_advance(p);
+      if (ps_expect(p, TOK_LPAREN)) {
+        ps_skip_until(p, SKIP_RPAREN, true);
+      }
+      if (!ps_accept(p, TOK_SEMI)) {
+        ps_expected_after(p, "';' after top-level asm block");
+      }
+      continue;
+    }
+    ps_declaration(p, true);
+  }
+  if (!p->stop) {
+    ps_check_tentative(p);
+  }
+  ps_unit_end(p);
+}

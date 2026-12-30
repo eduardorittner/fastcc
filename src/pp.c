@@ -288,6 +288,7 @@ typedef struct {
   Buf diag;       // diagnostics, as text for the standard error
   u32 errors;
   bool fatal;     // stop at the end of the current token
+  bool fatal_seen; // a fatal error was reported: report nothing more
 
   u32 *pages[PP_PAGES]; // macro of each identifier id, an index in macros
   Buf touched;          // u32 indices of the pages made
@@ -1057,10 +1058,156 @@ static const PPHeader PP_HEADERS[] = {
      "#define ckd_sub(R, A, B) __builtin_sub_overflow((A), (B), (R))\n"
      "#define ckd_mul(R, A, B) __builtin_mul_overflow((A), (B), (R))\n"
      "#endif\n"},
+    {"stdatomic.h",
+     "#ifndef __STDATOMIC_H\n"
+     "#define __STDATOMIC_H\n"
+     "#if __STDC_HOSTED__ && __has_include_next(<stdatomic.h>)\n"
+     "#include_next <stdatomic.h>\n"
+     "#else\n"
+     "#include <stddef.h>\n"
+     "#include <stdint.h>\n"
+     "#define ATOMIC_BOOL_LOCK_FREE __CLANG_ATOMIC_BOOL_LOCK_FREE\n"
+     "#define ATOMIC_CHAR_LOCK_FREE __CLANG_ATOMIC_CHAR_LOCK_FREE\n"
+     "#define ATOMIC_CHAR16_T_LOCK_FREE __CLANG_ATOMIC_CHAR16_T_LOCK_FREE\n"
+     "#define ATOMIC_CHAR32_T_LOCK_FREE __CLANG_ATOMIC_CHAR32_T_LOCK_FREE\n"
+     "#define ATOMIC_WCHAR_T_LOCK_FREE __CLANG_ATOMIC_WCHAR_T_LOCK_FREE\n"
+     "#define ATOMIC_SHORT_LOCK_FREE __CLANG_ATOMIC_SHORT_LOCK_FREE\n"
+     "#define ATOMIC_INT_LOCK_FREE __CLANG_ATOMIC_INT_LOCK_FREE\n"
+     "#define ATOMIC_LONG_LOCK_FREE __CLANG_ATOMIC_LONG_LOCK_FREE\n"
+     "#define ATOMIC_LLONG_LOCK_FREE __CLANG_ATOMIC_LLONG_LOCK_FREE\n"
+     "#define ATOMIC_POINTER_LOCK_FREE __CLANG_ATOMIC_POINTER_LOCK_FREE\n"
+     "#if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L\n"
+     "#define ATOMIC_VAR_INIT(value) (value)\n"
+     "#endif\n"
+     "#define atomic_init __c11_atomic_init\n"
+     "typedef enum memory_order {\n"
+     "  memory_order_relaxed = __ATOMIC_RELAXED,\n"
+     "  memory_order_consume = __ATOMIC_CONSUME,\n"
+     "  memory_order_acquire = __ATOMIC_ACQUIRE,\n"
+     "  memory_order_release = __ATOMIC_RELEASE,\n"
+     "  memory_order_acq_rel = __ATOMIC_ACQ_REL,\n"
+     "  memory_order_seq_cst = __ATOMIC_SEQ_CST\n"
+     "} memory_order;\n"
+     "#define kill_dependency(y) (y)\n"
+     "void atomic_thread_fence(memory_order);\n"
+     "void atomic_signal_fence(memory_order);\n"
+     "#define atomic_thread_fence(order) __c11_atomic_thread_fence(order)\n"
+     "#define atomic_signal_fence(order) __c11_atomic_signal_fence(order)\n"
+     "#define atomic_is_lock_free(obj) __c11_atomic_is_lock_free(sizeof(*(obj)))\n"
+     "#include <__stdatomic_types.h>\n"
+     "#include <__stdatomic_ops.h>\n"
+     "#endif\n"
+     "#endif\n"},
+    // stdatomic.h in pieces, each a string literal C99 compilers must take
+    {"__stdatomic_types.h",
+     "#ifndef __STDATOMIC_TYPES_H\n"
+     "#define __STDATOMIC_TYPES_H\n"
+     "typedef _Atomic(_Bool) atomic_bool;\n"
+     "typedef _Atomic(char) atomic_char;\n"
+     "typedef _Atomic(signed char) atomic_schar;\n"
+     "typedef _Atomic(unsigned char) atomic_uchar;\n"
+     "typedef _Atomic(short) atomic_short;\n"
+     "typedef _Atomic(unsigned short) atomic_ushort;\n"
+     "typedef _Atomic(int) atomic_int;\n"
+     "typedef _Atomic(unsigned int) atomic_uint;\n"
+     "typedef _Atomic(long) atomic_long;\n"
+     "typedef _Atomic(unsigned long) atomic_ulong;\n"
+     "typedef _Atomic(long long) atomic_llong;\n"
+     "typedef _Atomic(unsigned long long) atomic_ullong;\n"
+     "typedef _Atomic(uint_least16_t) atomic_char16_t;\n"
+     "typedef _Atomic(uint_least32_t) atomic_char32_t;\n"
+     "typedef _Atomic(wchar_t) atomic_wchar_t;\n"
+     "typedef _Atomic(int_least8_t) atomic_int_least8_t;\n"
+     "typedef _Atomic(uint_least8_t) atomic_uint_least8_t;\n"
+     "typedef _Atomic(int_least16_t) atomic_int_least16_t;\n"
+     "typedef _Atomic(uint_least16_t) atomic_uint_least16_t;\n"
+     "typedef _Atomic(int_least32_t) atomic_int_least32_t;\n"
+     "typedef _Atomic(uint_least32_t) atomic_uint_least32_t;\n"
+     "typedef _Atomic(int_least64_t) atomic_int_least64_t;\n"
+     "typedef _Atomic(uint_least64_t) atomic_uint_least64_t;\n"
+     "typedef _Atomic(int_fast8_t) atomic_int_fast8_t;\n"
+     "typedef _Atomic(uint_fast8_t) atomic_uint_fast8_t;\n"
+     "typedef _Atomic(int_fast16_t) atomic_int_fast16_t;\n"
+     "typedef _Atomic(uint_fast16_t) atomic_uint_fast16_t;\n"
+     "typedef _Atomic(int_fast32_t) atomic_int_fast32_t;\n"
+     "typedef _Atomic(uint_fast32_t) atomic_uint_fast32_t;\n"
+     "typedef _Atomic(int_fast64_t) atomic_int_fast64_t;\n"
+     "typedef _Atomic(uint_fast64_t) atomic_uint_fast64_t;\n"
+     "typedef _Atomic(intptr_t) atomic_intptr_t;\n"
+     "typedef _Atomic(uintptr_t) atomic_uintptr_t;\n"
+     "typedef _Atomic(size_t) atomic_size_t;\n"
+     "typedef _Atomic(ptrdiff_t) atomic_ptrdiff_t;\n"
+     "typedef _Atomic(intmax_t) atomic_intmax_t;\n"
+     "typedef _Atomic(uintmax_t) atomic_uintmax_t;\n"
+     "#endif\n"},
+    {"__stdatomic_ops.h",
+     "#ifndef __STDATOMIC_OPS_H\n"
+     "#define __STDATOMIC_OPS_H\n"
+     "#define atomic_store(object, desired) __c11_atomic_store(object, desired, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_store_explicit __c11_atomic_store\n"
+     "#define atomic_load(object) __c11_atomic_load(object, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_load_explicit __c11_atomic_load\n"
+     "#define atomic_exchange(object, desired) __c11_atomic_exchange(object, desired, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_exchange_explicit __c11_atomic_exchange\n"
+     "#define atomic_compare_exchange_strong(object, expected, desired) __c11_atomic_compare_exchange_strong(object, expected, desired, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_compare_exchange_strong_explicit __c11_atomic_compare_exchange_strong\n"
+     "#define atomic_compare_exchange_weak(object, expected, desired) __c11_atomic_compare_exchange_weak(object, expected, desired, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_compare_exchange_weak_explicit __c11_atomic_compare_exchange_weak\n"
+     "#define atomic_fetch_add(object, operand) __c11_atomic_fetch_add(object, operand, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_fetch_add_explicit __c11_atomic_fetch_add\n"
+     "#define atomic_fetch_sub(object, operand) __c11_atomic_fetch_sub(object, operand, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_fetch_sub_explicit __c11_atomic_fetch_sub\n"
+     "#define atomic_fetch_or(object, operand) __c11_atomic_fetch_or(object, operand, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_fetch_or_explicit __c11_atomic_fetch_or\n"
+     "#define atomic_fetch_xor(object, operand) __c11_atomic_fetch_xor(object, operand, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_fetch_xor_explicit __c11_atomic_fetch_xor\n"
+     "#define atomic_fetch_and(object, operand) __c11_atomic_fetch_and(object, operand, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_fetch_and_explicit __c11_atomic_fetch_and\n"
+     "typedef struct atomic_flag { atomic_bool _Value; } atomic_flag;\n"
+     "#define ATOMIC_FLAG_INIT {0}\n"
+     "_Bool atomic_flag_test_and_set(volatile atomic_flag *);\n"
+     "_Bool atomic_flag_test_and_set_explicit(volatile atomic_flag *, memory_order);\n"
+     "void atomic_flag_clear(volatile atomic_flag *);\n"
+     "void atomic_flag_clear_explicit(volatile atomic_flag *, memory_order);\n"
+     "#define atomic_flag_test_and_set(object) __c11_atomic_exchange(&(object)->_Value, 1, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_flag_test_and_set_explicit(object, order) __c11_atomic_exchange(&(object)->_Value, 1, order)\n"
+     "#define atomic_flag_clear(object) __c11_atomic_store(&(object)->_Value, 0, __ATOMIC_SEQ_CST)\n"
+     "#define atomic_flag_clear_explicit(object, order) __c11_atomic_store(&(object)->_Value, 0, order)\n"
+     "#endif\n"},
     {"varargs.h", "#error \"Please use <stdarg.h> instead of <varargs.h>\"\n"},
 };
 
 static const u32 PP_HEADER_COUNT = LEX_COUNT(PP_HEADERS);
+
+// <arm_neon.h> and <arm_acle.h>, from src/neon.c: their pieces joined by
+// pp_global_init
+static struct {
+  const char *name;
+  const char *const *pieces;
+  u32 count;
+  char *text;
+} pp_arm_headers[] = {
+    {"arm_neon.h", PP_NEON, LEX_COUNT(PP_NEON), NULL},
+    {"arm_acle.h", PP_ACLE, LEX_COUNT(PP_ACLE), NULL},
+};
+
+static void pp_arm_headers_init(void) {
+  for (u32 h = 0; h < LEX_COUNT(pp_arm_headers); h++) {
+    u64 n = 0;
+    for (u32 i = 0; i < pp_arm_headers[h].count; i++) {
+      n += strlen(pp_arm_headers[h].pieces[i]);
+    }
+    char *text = ArenaPush(ArenaNew(n + 4096), n + 1, 1);
+    u64 at = 0;
+    for (u32 i = 0; i < pp_arm_headers[h].count; i++) {
+      u64 m = strlen(pp_arm_headers[h].pieces[i]);
+      memcpy(text + at, pp_arm_headers[h].pieces[i], m);
+      at += m;
+    }
+    text[at] = 0;
+    pp_arm_headers[h].text = text;
+  }
+}
 
 // --------------------------------------
 // Maps from strings
@@ -1296,9 +1443,13 @@ static void pp_diag_includes(PP *pp, u32 inst) {
 }
 
 // Reports what is wrong at loc, or for the whole unit if loc is LEX_NONE.
-// severity is "error", "warning" or "note".
+// severity is "fatal error", "error", "warning" or "note". After a fatal
+// error nothing more is reported, as in Clang.
 static void pp_diag(PP *pp, u32 loc, const char *severity, const char *fmt,
                     ...) {
+  if (pp->fatal_seen) {
+    return;
+  }
   char msg[1024];
   va_list ap;
   va_start(ap, fmt);
@@ -1316,8 +1467,11 @@ static void pp_diag(PP *pp, u32 loc, const char *severity, const char *fmt,
              severity, msg);
   }
   pp_diag_text(pp, text);
-  if (severity[0] == 'e') {
+  if (severity[0] == 'e' || severity[0] == 'f') {
     pp->errors++;
+  }
+  if (severity[0] == 'f') {
+    pp->fatal_seen = true;
   }
 }
 
@@ -1643,6 +1797,7 @@ static struct {
 
 static void pp_global_init(void) {
   pp_tables_init();
+  pp_arm_headers_init();
   platform_mutex_init(&pp_pool.mutex);
   platform_mutex_init(&pp_dir_cache.mutex);
   pp_dir_cache.arena = ArenaNew(PP_ARENA_RESERVE);
@@ -1840,6 +1995,12 @@ static u32 pp_try_dir(PP *pp, const PPDir *d, const char *name, u32 len) {
         return pp_file_get(pp, path, PP_HEADERS[i].text);
       }
     }
+    for (u32 h = 0; h < LEX_COUNT(pp_arm_headers); h++) {
+      if (strlen(pp_arm_headers[h].name) == len && memcmp(pp_arm_headers[h].name, name, len) == 0) {
+        char *path = pp_join(pp->scratch, PP_BUILTIN_DIR, strlen(PP_BUILTIN_DIR), name, len);
+        return pp_file_get(pp, path, pp_arm_headers[h].text);
+      }
+    }
     return UINT32_MAX;
   }
   if (!d->framework) {
@@ -1999,7 +2160,7 @@ static void pp_include(PP *pp, PPSrc *s, const char *name, u32 len,
     // <angled> name found as a "quoted" one is included anyway.
     if (!angled || !pp_find_header(pp, name, len, false, from, s->inst, &file,
                                    &dir, &system)) {
-      pp_diag(pp, loc, "error", "'%.*s' file not found", (int)len, name);
+      pp_diag(pp, loc, "fatal error", "'%.*s' file not found", (int)len, name);
       return;
     }
     pp_diag(pp, loc, "error",
@@ -4282,7 +4443,7 @@ static void pp_embed(PP *pp, PPSrc *s, u32 n, u32 loc) {
   PlatformFile file;
   if (!pp_embed_find(pp, name, (u32)strlen(name), angled, path, sizeof(path)) ||
       !platform_file_open(path, &file)) {
-    pp_diag(pp, loc, "error", "'%s' file not found", name);
+    pp_diag(pp, loc, "fatal error", "'%s' file not found", name);
     return;
   }
   u32 mark = PP_COUNT(pp->result, PPToken);
@@ -4441,6 +4602,7 @@ static bool pp_begin(PP *pp, const PPOptions *opt, const char *main,
   pp->cwd = cwd;
   pp->errors = 0;
   pp->fatal = false;
+  pp->fatal_seen = false;
   pp->nest = 0;
   pp->in_if = false;
   pp->counter = 0;

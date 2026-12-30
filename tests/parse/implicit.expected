@@ -1,0 +1,25 @@
+implicit.c:2:16: error: call to undeclared function 'foo'; ISO C99 and later do not support implicit function declarations
+implicit.c:2:24: error: call to undeclared function 'bar'; ISO C99 and later do not support implicit function declarations
+implicit.c:2:31: error: call to undeclared function 'baz'; ISO C99 and later do not support implicit function declarations
+implicit.c:3:6: error: conflicting types for 'foo'
+implicit.c:2:16: note: previous implicit declaration is here
+implicit.c:5:5: error: redefinition of 'baz' as different kind of symbol
+implicit.c:2:31: note: previous definition is here
+implicit.c:6:16: error: call to undeclared library function 'strlen' with type 'unsigned long (const char *)'; ISO C99 and later do not support implicit function declarations
+implicit.c:7:5: error: redefinition of 'strlen' as different kind of symbol
+implicit.c:6:16: note: previous definition is here
+implicit.c:8:23: error: expected parameter declarator
+implicit.c:8:23: error: expected ')'
+implicit.c:8:15: note: to match this '('
+implicit.c:8:14: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int
+implicit.c:9:1: error: unknown type name 'size_t'
+implicit.c:9:56: error: unknown type name 'size_t'
+implicit.c:9:66: error: unknown type name 'size_t'
+implicit.c:10:53: error: unknown type name 'size_t'
+implicit.c:10:63: error: unknown type name 'size_t'
+implicit.c:11:5: error: conflicting types for '__builtin_object_size'
+implicit.c:12:5: error: conflicting types for '__builtin_expect'
+implicit.c:13:5: error: conflicting types for '__builtin_memcpy'
+implicit.c:15:23: error: use of unknown builtin '__builtin_ia32_foo'
+fastcc: fatal error: too many errors emitted, stopping now
+exit 1

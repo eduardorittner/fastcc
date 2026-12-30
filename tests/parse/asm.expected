@@ -1,0 +1,10 @@
+asm.c:4:31: error: use of undeclared identifier 'zz'
+asm.c:5:31: error: use of undeclared identifier 'q1'
+asm.c:6:22: error: use of undeclared identifier 'q2'
+asm.c:7:39: error: use of undeclared identifier 'q3'
+asm.c:10:17: error: expected string literal in 'asm'
+asm.c:11:11: error: expected string literal in 'asm'
+asm.c:12:24: error: expected ')'
+asm.c:12:10: note: to match this '('
+asm.c:9:30: error: use of undeclared label 'nolbl'
+exit 1

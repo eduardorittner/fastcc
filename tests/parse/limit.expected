@@ -1,0 +1,21 @@
+limit.c:2:10: error: use of undeclared identifier 'u1'
+limit.c:2:23: error: use of undeclared identifier 'u2'
+limit.c:2:36: error: use of undeclared identifier 'u3'
+limit.c:2:49: error: use of undeclared identifier 'u4'
+limit.c:2:62: error: use of undeclared identifier 'u5'
+limit.c:3:10: error: use of undeclared identifier 'u6'
+limit.c:3:23: error: use of undeclared identifier 'u7'
+limit.c:3:36: error: use of undeclared identifier 'u8'
+limit.c:3:49: error: use of undeclared identifier 'u9'
+limit.c:3:63: error: use of undeclared identifier 'u10'; did you mean 'a10'?
+limit.c:3:63: error: initializer element is not a compile-time constant
+limit.c:4:11: error: use of undeclared identifier 'u11'; did you mean 'a11'?
+limit.c:4:11: error: initializer element is not a compile-time constant
+limit.c:4:26: error: use of undeclared identifier 'u12'; did you mean 'a12'?
+limit.c:4:26: error: initializer element is not a compile-time constant
+limit.c:4:41: error: use of undeclared identifier 'u13'; did you mean 'a13'?
+limit.c:4:41: error: initializer element is not a compile-time constant
+limit.c:4:56: error: use of undeclared identifier 'u14'; did you mean 'a14'?
+limit.c:4:56: error: initializer element is not a compile-time constant
+fastcc: fatal error: too many errors emitted, stopping now
+exit 1

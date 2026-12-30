@@ -16,7 +16,10 @@
 #include "unicode.c"
 #include "lex.c"
 #include "cache.c"
+#include "neon.c"
 #include "pp.c"
+#include "types.c"
+#include "parse.c"
 #include "server.c"
 #include "client.c"
 

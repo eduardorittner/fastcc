@@ -394,6 +394,26 @@ static const char *lex_kind_name(u8 kind) {
   X(ID___TYPEOF__, "__typeof__")                                               \
   X(ID___VOLATILE, "__volatile")                                               \
   X(ID___VOLATILE__, "__volatile__")                                           \
+  X(ID__FLOAT16, "_Float16")                                                   \
+  X(ID___FP16, "__fp16")                                                       \
+  X(ID___BF16, "__bf16")                                                       \
+  X(ID__NONNULL, "_Nonnull")                                                   \
+  X(ID__NULLABLE, "_Nullable")                                                 \
+  X(ID__NULLABLE_RESULT, "_Nullable_result")                                   \
+  X(ID__NULL_UNSPECIFIED, "_Null_unspecified")                                 \
+  X(ID___PRIVATE_EXTERN__, "__private_extern__")                               \
+  X(ID___FUNC__, "__func__")                                                   \
+  X(ID___FUNCTION__, "__FUNCTION__")                                           \
+  X(ID___PRETTY_FUNCTION__, "__PRETTY_FUNCTION__")                             \
+  X(ID___BUILTIN_CONVERTVECTOR, "__builtin_convertvector")                     \
+  X(ID___BUILTIN_BIT_CAST, "__builtin_bit_cast")                               \
+  X(ID___BUILTIN_AVAILABLE, "__builtin_available")                             \
+  X(ID___TYPEOF_UNQUAL, "__typeof_unqual")                                     \
+  X(ID___TYPEOF_UNQUAL__, "__typeof_unqual__")                                 \
+  X(ID___COMPLEX, "__complex")                                                 \
+  X(ID___COMPLEX__, "__complex__")                                             \
+  X(ID___REAL, "__real")                                                       \
+  X(ID___IMAG, "__imag")                                                       \
   X(ID_INCLUDE, "include")                                                     \
   X(ID_INCLUDE_NEXT, "include_next")                                           \
   X(ID_IMPORT, "import")                                                       \
@@ -457,7 +477,11 @@ static const char *lex_kind_name(u8 kind) {
   X(ID___LIMIT__, "__limit__")                                                 \
   X(ID___PREFIX__, "__prefix__")                                               \
   X(ID___SUFFIX__, "__suffix__")                                               \
-  X(ID___IF_EMPTY__, "__if_empty__")
+  X(ID___IF_EMPTY__, "__if_empty__")                                           \
+  X(ID___BUILTIN_VA_LIST, "__builtin_va_list")                                 \
+  X(ID___BUILTIN_MS_VA_LIST, "__builtin_ms_va_list")                           \
+  X(ID___INT128_T, "__int128_t")                                               \
+  X(ID___UINT128_T, "__uint128_t")
 
 typedef enum {
   LEX_PREDEFINED(LEX_ENUM) ID_PREDEFINED_COUNT,
@@ -546,6 +570,12 @@ void lex_keywords(Dialect d, KeywordTable *t) {
   lex_keyword_alias(t, ID___TYPEOF__, ID_TYPEOF);
   lex_keyword_alias(t, ID___VOLATILE, ID_VOLATILE);
   lex_keyword_alias(t, ID___VOLATILE__, ID_VOLATILE);
+  lex_keyword_alias(t, ID___TYPEOF_UNQUAL, ID_TYPEOF_UNQUAL);
+  lex_keyword_alias(t, ID___TYPEOF_UNQUAL__, ID_TYPEOF_UNQUAL);
+  lex_keyword_alias(t, ID___COMPLEX, ID__COMPLEX);
+  lex_keyword_alias(t, ID___COMPLEX__, ID__COMPLEX);
+  lex_keyword_alias(t, ID___REAL, ID___REAL__);
+  lex_keyword_alias(t, ID___IMAG, ID___IMAG__);
 }
 
 // Identifier table

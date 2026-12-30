@@ -16,7 +16,7 @@ SRC = $(wildcard src/*.c)
 # file, plus the configuration.
 BUILD_ID := $(shell cat $(SRC) Makefile | cksum | cut -d' ' -f1)
 
-.PHONY: all debug release refs test clean unicode
+.PHONY: all debug release refs test clean unicode neon
 
 all: debug
 
@@ -54,11 +54,28 @@ unicode: build/tools/unicode
 		https://www.unicode.org/Public/UCD/latest/ucd/DerivedCoreProperties.txt
 	build/tools/unicode build/unicode/DerivedCoreProperties.txt > src/unicode.c
 
+# The text of <arm_neon.h> and <arm_acle.h> in src/neon.c, from Clang's. Run by
+# hand on a machine whose clang targets AArch64.
+build/tools/neon: tools/neon.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS_COMMON) $(CFLAGS_EXTRA) $(CFLAGS_RELEASE) -o $@ tools/neon.c
+
+neon: build/tools/neon
+	@mkdir -p build/neon
+	for h in neon acle stdint; do \
+	  if [ $$h = stdint ]; then f=stdint.h; else f=arm_$$h.h; fi; \
+	  printf '#include <%s>\n' $$f > build/neon/$$h.c; \
+	  clang -E -P build/neon/$$h.c > build/neon/$$h.pre || exit 1; \
+	  clang -E -dM build/neon/$$h.c > build/neon/$$h.dm || exit 1; \
+	done
+	build/tools/neon build/neon > src/neon.c
+
 # Black-box tests of the debug build
 test: build/debug/fastcc
 	tests/lex.sh build/debug/fastcc
 	tests/cache.sh build/debug/fastcc
 	tests/pp.sh build/debug/fastcc
+	tests/parse.sh build/debug/fastcc
 
 # Keeps the fetched reference projects in build/refs
 clean:

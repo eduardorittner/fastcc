@@ -1,0 +1,16 @@
+typos.c:7:3: error: unknown type name 'uint33'; did you mean 'uint32'?
+typos.c:8:3: error: unknown type name '__reserved_typ'; did you mean '__reserved_type'?
+typos.c:9:3: error: use of undeclared identifier 'myvariabl'; did you mean 'myvariable'?
+typos.c:10:3: error: use of undeclared identifier '__hidden_va'; did you mean '__hidden_var'?
+typos.c:11:11: error: use of undeclared identifier 'myvariabe'; did you mean 'myvariable'?
+typos.c:11:23: error: use of undeclared identifier 'sizeo'; did you mean 'sizeof'?
+typos.c:12:3: error: use of undeclared identifier 'chr'; did you mean 'char'?
+typos.c:13:3: error: use of undeclared identifier 'size_t'; did you mean 'sizeof'?
+typos.c:13:10: error: use of undeclared identifier 'n'
+typos.c:14:3: error: use of undeclared identifier 'retrun'; did you mean 'return'?
+typos.c:15:3: error: call to undeclared function 'whle'; ISO C99 and later do not support implicit function declarations
+typos.c:20:3: error: use of undeclared identifier 'totl'; did you mean 'total'?
+typos.c:21:19: error: use of undeclared identifier 'totl'; did you mean 'total'?
+typos.c:22:14: error: use of undeclared identifier 'brek'; did you mean 'break'?
+typos.c:25:1: error: unknown type name 'uint3'; did you mean 'uint32'?
+exit 1

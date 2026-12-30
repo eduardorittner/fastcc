@@ -1,0 +1,8 @@
+declarators.c:3:7: error: a parameter list without types is only allowed in a function definition
+declarators.c:4:13: error: a parameter list without types is only allowed in a function definition
+declarators.c:4:9: error: a parameter list without types is only allowed in a function definition
+declarators.c:5:18: error: a parameter list without types is only allowed in a function definition
+declarators.c:7:1: error: type specifier missing, defaults to 'int'; ISO C99 and later do not support implicit int
+declarators.c:8:10: error: use of undeclared identifier 'UNDEFINED'
+declarators.c:9:22: error: use of undeclared identifier 'UNDEFINED2'
+exit 1
