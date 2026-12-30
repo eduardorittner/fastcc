@@ -104,7 +104,7 @@ static bool refs_fetch(const Project *p, const char *dir) {
     argv[n] = NULL;
     return refs_run(argv);
   }
-  char zip[REFS_PATH_MAX];
+  char zip[REFS_PATH_MAX + 8]; // dir and ".zip"
   snprintf(zip, sizeof(zip), "%s.zip", dir);
   char *curl[] = {"curl", "-fsSL", "-o", zip, (char *)p->url, NULL};
   char *unzip[] = {"unzip", "-q", "-j", "-o", zip, "-d", (char *)dir, NULL};
