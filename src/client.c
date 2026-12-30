@@ -11,12 +11,27 @@
 // The socket and the lock that guards it are named per user and compiler
 // build, so a client only ever reaches a server built from the same sources
 // with the same flags. The base layer picks the directory.
+//
+// FASTCC_SERVER_NAME, of letters, digits, '-' and '_', is added to the name,
+// so a client can reach a server of its own, started with its own
+// environment: tests use it to run one with a small cache budget.
 
 // Writes the socket and lock paths, each PLATFORM_IPC_PATH_MAX bytes
 bool client_paths(char *socket_path, char *lock_path) {
+  const char *own = platform_env_get("FASTCC_SERVER_NAME");
+  if (own == NULL) {
+    own = "";
+  }
+  for (const char *c = own; *c != 0; c++) {
+    bool ok = (*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+              (*c >= '0' && *c <= '9') || *c == '-' || *c == '_';
+    if (!ok) {
+      return false;
+    }
+  }
   char name[PLATFORM_IPC_PATH_MAX];
-  int n = snprintf(name, sizeof(name), "fastcc-%u-%s.sock", platform_user_id(),
-                   FASTCC_BUILD_ID);
+  int n = snprintf(name, sizeof(name), "fastcc-%u-%s%s%s.sock",
+                   platform_user_id(), FASTCC_BUILD_ID, *own ? "-" : "", own);
   if (n <= 0 || n >= (int)sizeof(name) ||
       !platform_ipc_path(socket_path, name)) {
     return false;

@@ -2525,6 +2525,40 @@ static void lex_finish(Lexer *lx, u64 size, bool file, Arena *out,
   memcpy(f->spelled, lx->spelled.data, lx->spelled.len);
 }
 
+// The bytes lex_copy needs for f, with each array 8-byte aligned
+static u64 lex_copy_bytes(const LexedFile *f) {
+  u64 n = f->token_count;
+  return ((n + 7) & ~(u64)7) + ((n * 4 + 7) & ~(u64)7) * 2 +
+         ((f->literal_bytes + 7) & ~(u64)7) +
+         (((u64)f->line_count * 4 + 7) & ~(u64)7) +
+         (((u64)f->diag_count * sizeof(LexDiag) + 7) & ~(u64)7) +
+         (((u64)f->spelled_count * sizeof(LexSpelled) + 7) & ~(u64)7);
+}
+
+static u8 *lex_copy_array(u8 **dst, const void *src, u64 len) {
+  u8 *at = *dst;
+  memcpy(at, src, len);
+  *dst += (len + 7) & ~(u64)7;
+  return at;
+}
+
+// Copies f's arrays into the lex_copy_bytes(f) bytes at dst, 8-byte aligned,
+// and describes the copy in out
+static void lex_copy(const LexedFile *f, u8 *dst, LexedFile *out) {
+  u64 n = f->token_count;
+  *out = *f;
+  out->kinds = lex_copy_array(&dst, f->kinds, n);
+  out->offsets = (u32 *)(void *)lex_copy_array(&dst, f->offsets, n * 4);
+  out->payloads = (u32 *)(void *)lex_copy_array(&dst, f->payloads, n * 4);
+  out->literals = lex_copy_array(&dst, f->literals, f->literal_bytes);
+  out->line_starts = (u32 *)(void *)lex_copy_array(
+      &dst, f->line_starts, (u64)f->line_count * 4);
+  out->diags = (LexDiag *)(void *)lex_copy_array(
+      &dst, f->diags, (u64)f->diag_count * sizeof(LexDiag));
+  out->spelled = (LexSpelled *)(void *)lex_copy_array(
+      &dst, f->spelled, (u64)f->spelled_count * sizeof(LexSpelled));
+}
+
 // Lexes the whole stream and copies the result into out
 LexFileResult lex_file(Lexer *lx, FileStream *s, Arena *out, LexedFile *f) {
   lex_begin(lx);

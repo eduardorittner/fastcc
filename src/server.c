@@ -174,6 +174,7 @@ typedef struct {
   u32 features;
   KeywordTable keywords;
   LitConfig lits;
+  CacheSession session; // what this request has checked in the file cache
 } DriverLex;
 
 // A window slot: one file's job and its result
@@ -247,6 +248,30 @@ static const char *driver_read_lex(DriverLocal *d, const DriverOptions *opt,
   return "file kept changing while read";
 }
 
+// Records a lexed file's counts and dumps it for the dump actions
+static void driver_lex_use(DriverFile *f, const LexedFile *use,
+                           DriverLocal *d) {
+  DriverLex *dl = f->dl;
+  const DriverOptions *opt = dl->opt;
+  f->bytes = use->size;
+  f->tokens = use->token_count;
+  f->lines = use->line_count;
+  if (opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS) {
+    if (dl->count > 1) {
+      const char *input = dl->inputs[f->input];
+      BufAppend(&f->out, "# ", 2);
+      BufAppend(&f->out, input, strlen(input));
+      BufAppend(&f->out, "\n", 1);
+    }
+    if (opt->action == DRIVER_DUMP) {
+      lex_dump(use, &driver_idents, &f->out);
+    } else {
+      lex_dump_tokens(use, &driver_idents, &dl->keywords, &dl->lits,
+                      &d->scratch, &f->out);
+    }
+  }
+}
+
 static void driver_lex_file(WorkCtx *ctx, void *arg) {
   DriverFile *f = arg;
   DriverLex *dl = f->dl;
@@ -262,11 +287,12 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
   }
 
   const LexedFile *use = NULL;
+  CacheGen *pin = NULL;
   CachePath *claim = NULL;
   if (!opt->no_cache) {
     u64 t0 = platform_time_ns();
-    CacheResult r =
-        cache_lookup(&driver_cache, ctx, path, dl->features, &use, &claim);
+    CacheResult r = cache_lookup(&driver_cache, &dl->session, ctx, path,
+                                 dl->features, &use, &pin, &claim);
     f->io_ns += platform_time_ns() - t0;
     if (r == CACHE_NO_FILE) {
       f->error = "cannot open";
@@ -275,60 +301,31 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
     f->hit = r == CACHE_HIT;
   }
 
-  // A file the cache may keep goes into the thread's cache arena, which this
-  // job pops back to mark if the cache does not keep it
+  // A file lexed here is in the job's arena; the cache keeps a copy of it
   ArenaTemp temp = ArenaTempBegin(ctx->arena);
-  Arena *keep = cache_arena(ctx);
-  u64 mark = keep->offset;
-  bool kept = false;
+  LexedFile lexed;
   if (use == NULL) {
-    bool cacheable = claim != NULL && cache_has_room(&driver_cache, 0);
-    Arena *out = cacheable ? keep : ctx->arena;
-    LexedFile lexed;
     PlatformFileInfo info;
     i64 read_at;
     Hash128 hash;
-    const char *error = driver_read_lex(d, opt, path, out, &lexed, &info,
-                                        &read_at, &hash, f);
+    const char *error = driver_read_lex(d, opt, path, ctx->arena, &lexed,
+                                        &info, &read_at, &hash, f);
     if (error != NULL) {
       if (claim != NULL) {
         cache_abandon(&driver_cache, ctx, claim);
       }
-      ArenaPopTo(keep, mark);
       ArenaTempEnd(temp);
       f->error = error;
       return;
     }
     use = &lexed;
     if (claim != NULL) {
-      use = cache_store(&driver_cache, ctx, claim, &info, read_at, hash,
-                        dl->features, &lexed,
-                        cacheable ? keep->offset - mark : UINT64_MAX, &kept);
-    }
-    if (use != &lexed && !kept) {
-      ArenaPopTo(keep, mark); // an equal file was cached already
+      use = cache_store(&driver_cache, &dl->session, ctx, claim, &info,
+                        read_at, hash, dl->features, &lexed, &pin);
     }
   }
-
-  f->bytes = use->size;
-  f->tokens = use->token_count;
-  f->lines = use->line_count;
-  if (opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS) {
-    if (dl->count > 1) {
-      BufAppend(&f->out, "# ", 2);
-      BufAppend(&f->out, input, strlen(input));
-      BufAppend(&f->out, "\n", 1);
-    }
-    if (opt->action == DRIVER_DUMP) {
-      lex_dump(use, &driver_idents, &f->out);
-    } else {
-      lex_dump_tokens(use, &driver_idents, &dl->keywords, &dl->lits,
-                      &d->scratch, &f->out);
-    }
-  }
-  if (!kept && keep->offset > mark) {
-    ArenaPopTo(keep, mark);
-  }
+  driver_lex_use(f, use, d);
+  cache_unpin(pin);
   ArenaTempEnd(temp);
 }
 
@@ -351,6 +348,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
                     .features = lex_features(opt->dialect),
                     .lits = lit_config(opt->dialect)};
   lex_keywords(opt->dialect, &dl->keywords);
+  cache_session_begin(&dl->session);
   bool dump = opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS;
 
   u32 threads = ctx->pool->workers + (ctx == work_pool_owner(ctx->pool));
@@ -405,21 +403,24 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
   u64 wall_ns = platform_time_ns() - t0;
 
   if (opt->action == DRIVER_BENCH) {
-    char line[320];
+    char line[400];
     int n = snprintf(line, sizeof(line),
                      "files %llu bytes %llu tokens %llu lines %llu "
                      "identifiers %u lex_ns %llu io_ns %llu wall_ns %llu "
-                     "threads %u hits %llu\n",
+                     "threads %u hits %llu stats %llu cached_bytes %llu\n",
                      (unsigned long long)files_ok, (unsigned long long)bytes,
                      (unsigned long long)tokens, (unsigned long long)lines,
                      ident_count(&driver_idents),
                      (unsigned long long)lex_ns, (unsigned long long)io_ns,
                      (unsigned long long)wall_ns, threads,
-                     (unsigned long long)hits);
+                     (unsigned long long)hits,
+                     (unsigned long long)dl->session.stats,
+                     (unsigned long long)cache_bytes(&driver_cache));
     BufAppend(&out, line, (u64)n);
   }
   driver_flush(req->out, &out);
   BufRelease(&out);
+  cache_session_end(&dl->session);
   if (dump) {
     for (u32 k = 0; k < window; k++) {
       BufRelease(&files[k].out);
