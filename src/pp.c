@@ -171,9 +171,19 @@ typedef struct {
   u32 parent_loc; // the #include's location, or LEX_NONE
   i32 dir;        // the search directory it was found in, or -1
   bool system;
-  i64 line_delta; // what #line added to its line numbers
-  u32 presumed;   // the file name #line gave, a spelling offset, or 0
+  u32 mark; // its latest #line, an index in PP.line_marks, or 0
 } PPInst;
+
+// What a #line changed, from a location on. An instance's marks are kept,
+// not overwritten, so that a token printed or reported after a later #line
+// still gets the numbering its own place had.
+typedef struct {
+  u32 loc;        // the first location it applies to
+  u32 prev;       // the instance's mark before it, or 0
+  i64 line_delta; // what it adds to line numbers
+  u32 presumed;   // the file name it gave, a spelling offset, or 0
+  bool system;    // whether the instance is a system header from here on
+} PPLineMark;
 
 typedef enum {
   PP_SRC_FILE,
@@ -291,6 +301,7 @@ typedef struct {
   Buf insts;     // PPInst
   u32 next_base;
   Buf expansions; // PPExpansion, index 0 unused
+  Buf line_marks; // PPLineMark, index 0 unused
 
   Buf srcs;   // PPSrc
   Buf toks;   // the token lists' tokens
@@ -2998,6 +3009,18 @@ static bool pp_pragma(PP *pp, PPSrc *s, const PPToken *t, u32 n, u32 loc) {
   return true;
 }
 
+// The #line in force at loc in instance in, or NULL for none
+static const PPLineMark *pp_mark_at(const PP *pp, const PPInst *in, u32 loc) {
+  for (u32 m = in->mark; m != 0;) {
+    const PPLineMark *mk = &PP_AT(pp->line_marks, PPLineMark, m);
+    if (mk->loc <= loc) {
+      return mk;
+    }
+    m = mk->prev;
+  }
+  return NULL;
+}
+
 static void pp_line_directive(PP *pp, PPSrc *s, u32 n, u32 loc, bool gnu) {
   PPToken *copy = ArenaPush(pp->scratch, (u64)n * sizeof(PPToken) + 1, 8);
   memcpy(copy, pp->line.data, (u64)n * sizeof(PPToken));
@@ -3029,20 +3052,31 @@ static void pp_line_directive(PP *pp, PPSrc *s, u32 n, u32 loc, bool gnu) {
     u32 last = n > 0 ? copy[n - 1].loc : loc;
     u32 line, col;
     lex_line_col(lf, last - pp_inst(pp, s->inst)->base, &line, &col);
+    // It applies after its own last token; the name, if none is given,
+    // stays what the last #line gave
     PPInst *in = pp_inst(pp, s->inst);
-    in->line_delta = (i64)value - (i64)(line + 1);
+    const PPLineMark *before = pp_mark_at(pp, in, last);
+    u32 presumed = before != NULL ? before->presumed : 0;
     if (m >= 2 && pp_destringize(pp, &e[1])) {
-      in->presumed = pp_spell_add(pp, pp->text.data, (u32)pp->text.len);
+      presumed = pp_spell_add(pp, pp->text.data, (u32)pp->text.len);
     }
     if (gnu) {
       for (u32 i = 2; i < m; i++) {
         u32 len;
         const u8 *sp = pp_spelling(pp, &e[i], &len);
         if (len == 1 && sp[0] == '3') {
-          pp_inst(pp, s->inst)->system = true;
+          in->system = true;
         }
       }
     }
+    u32 mi = PP_COUNT(pp->line_marks, PPLineMark);
+    PPLineMark *mk = pp_push(&pp->line_marks, sizeof(PPLineMark));
+    *mk = (PPLineMark){.loc = last + 1,
+                       .prev = in->mark,
+                       .line_delta = (i64)value - (i64)(line + 1),
+                       .presumed = presumed,
+                       .system = in->system};
+    in->mark = mi;
     pp_event(pp, PP_TOK_LEAVE, s->inst, LEX_NONE);
   }
   pp_truncate(&pp->exp, mark, sizeof(PPToken));
@@ -3773,9 +3807,11 @@ static void pp_presumed(PP *pp, u32 loc, const char **path, u32 *line) {
   PPFile *f = pp_file(pp, in->file);
   u32 col;
   lex_line_col(f->lexed, loc - in->base, line, &col);
-  *line = (u32)((i64)*line + in->line_delta);
-  *path = in->presumed != 0 ? (const char *)pp_spell_at(pp, in->presumed)
-                            : f->path;
+  const PPLineMark *mk = pp_mark_at(pp, in, loc);
+  *line = (u32)((i64)*line + (mk != NULL ? mk->line_delta : 0));
+  *path = mk != NULL && mk->presumed != 0
+              ? (const char *)pp_spell_at(pp, mk->presumed)
+              : f->path;
 }
 
 static u32 pp_current_inst(PP *pp) {
@@ -3819,7 +3855,13 @@ static bool pp_builtin(PP *pp, u32 mi, PPToken *name) {
   switch (id) {
   case ID___FILE__:
   case ID___FILE_NAME__: {
-    pp_presumed(pp, pp_inst(pp, pp_current_inst(pp))->base, &path, &line);
+    // The file being read, as the latest #line in it names it
+    const PPInst *in = pp_inst(pp, pp_current_inst(pp));
+    const PPLineMark *mk =
+        in->mark != 0 ? &PP_AT(pp->line_marks, PPLineMark, in->mark) : NULL;
+    path = mk != NULL && mk->presumed != 0
+               ? (const char *)pp_spell_at(pp, mk->presumed)
+               : pp_file(pp, in->file)->path;
     const char *p = path;
     if (id == ID___FILE_NAME__) {
       u64 dl = platform_path_dir_len(path);
@@ -4283,7 +4325,8 @@ static PP *pp_acquire(void) {
                  &pp->bodies, &pp->param_ids, &pp->pushed, &pp->files,
                  &pp->insts, &pp->expansions, &pp->srcs, &pp->toks,
                  &pp->conds, &pp->args,  &pp->argv,    &pp->result,
-                 &pp->exp,   &pp->line,  &pp->text,    &pp->events};
+                 &pp->exp,   &pp->line,  &pp->text,    &pp->events,
+                 &pp->line_marks};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufInit(bufs[i], PP_BUF_RESERVE);
   }
@@ -4380,13 +4423,15 @@ static bool pp_begin(PP *pp, const PPOptions *opt, const char *main,
                  &pp->bodies, &pp->param_ids, &pp->pushed, &pp->files,
                  &pp->insts, &pp->expansions, &pp->srcs, &pp->toks,
                  &pp->conds, &pp->args,  &pp->argv,    &pp->result,
-                 &pp->exp,   &pp->line,  &pp->text,    &pp->events};
+                 &pp->exp,   &pp->line,  &pp->text,    &pp->events,
+                 &pp->line_marks};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufReset(bufs[i]);
   }
   pp_push(&pp->spell, 4); // offset 0 is no spelling
   pp_push(&pp->macros, sizeof(PPMacro));
   pp_push(&pp->expansions, sizeof(PPExpansion));
+  pp_push(&pp->line_marks, sizeof(PPLineMark));
   pp->file_map = pp_map_new(pp->arena);
   pp->dir_map = pp_map_new(pp->arena);
   pp_add_builtins(pp);
@@ -4560,22 +4605,27 @@ static void pp_print_where(PPPrinter *p, u32 at, u32 *inst, u32 *line) {
                                        : p->inst_hi;
   }
   *inst = p->at_inst;
-  *line = (u32)((i64)p->at_index + 1 + pp_inst(pp, p->at_inst)->line_delta);
+  const PPLineMark *mk = pp_mark_at(pp, pp_inst(pp, p->at_inst), at);
+  *line = (u32)((i64)p->at_index + 1 + (mk != NULL ? mk->line_delta : 0));
 }
 
-static void pp_print_marker(PPPrinter *p, u32 inst, u32 line, u8 flag) {
+// A line marker for instance inst, as #line presents it at loc
+static void pp_print_marker(PPPrinter *p, u32 inst, u32 loc, u32 line,
+                            u8 flag) {
   if (!p->line_start) {
     BufAppend(p->out, "\n", 1);
   }
   if (p->markers) {
     PPInst *in = pp_inst(p->pp, inst);
-    const char *path = in->presumed != 0
-                           ? (const char *)pp_spell_at(p->pp, in->presumed)
+    const PPLineMark *mk = pp_mark_at(p->pp, in, loc);
+    const char *path = mk != NULL && mk->presumed != 0
+                           ? (const char *)pp_spell_at(p->pp, mk->presumed)
                            : pp_file(p->pp, in->file)->path;
+    bool system = mk != NULL ? mk->system : in->system;
     char text[PP_PATH_MAX + 64];
     int n = snprintf(text, sizeof(text), "# %u \"%s\"%s%s\n", line, path,
                      flag == 1 ? " 1" : flag == 2 ? " 2" : "",
-                     in->system ? " 3" : "");
+                     system ? " 3" : "");
     BufAppend(p->out, text, (u64)n);
   }
   p->inst = inst;
@@ -4627,7 +4677,8 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
   switch (t->kind) {
   case PP_TOK_ENTER: {
     bool main = pp_inst(pp, t->payload)->parent_loc == LEX_NONE;
-    pp_print_marker(p, t->payload, 1, main ? 0 : 1);
+    pp_print_marker(p, t->payload, pp_inst(pp, t->payload)->base, 1,
+                    main ? 0 : 1);
     return;
   }
   case PP_TOK_LEAVE:
@@ -4639,7 +4690,8 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
       const char *path;
       u32 line;
       pp_presumed(pp, t->loc, &path, &line);
-      pp_print_marker(p, t->payload, line + (t->aux == 1 ? 0 : 1), 2);
+      pp_print_marker(p, t->payload, t->loc, line + (t->aux == 1 ? 0 : 1),
+                      2);
     }
     return;
   case PP_TOK_EOL:
@@ -4662,7 +4714,7 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
     u32 inst, line;
     pp_print_where(p, at, &inst, &line);
     if (inst != p->inst || p->resync) {
-      pp_print_marker(p, inst, line, p->resync ? p->resync_flag : 0);
+      pp_print_marker(p, inst, at, line, p->resync ? p->resync_flag : 0);
       p->resync = false;
     } else if (line > p->line) {
       if (line - p->line <= PP_GAP_LINES) {
@@ -4673,7 +4725,7 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
         p->line_start = true;
         p->have_prev = false;
       } else {
-        pp_print_marker(p, inst, line, 0);
+        pp_print_marker(p, inst, at, line, 0);
       }
     }
   }

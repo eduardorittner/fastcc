@@ -62,5 +62,28 @@ for src in *.c; do
   done
 done
 [ "$mode" = "--update" ] && exit 0
+
+# --fastcc-time leaves the output alone and reports every stage on stderr.
+# recursion.c has no diagnostics, so its expected file is stdout alone.
+for run in in-process server; do
+  if [ $run = in-process ]; then
+    export FASTCC_NO_SERVER=1
+  fi
+  "$fastcc" --fastcc-time -E -nostdinc recursion.c > time.out 2> time.err
+  ok=true
+  cmp -s time.out recursion.expected || ok=false
+  for stage in "fastcc: time: 1 input" "  files " "  lex " "  preprocess " \
+      "  print " "  jobs " "  setup " "  write " "  request " "  process "; do
+    grep -q "^$stage" time.err || ok=false
+  done
+  if $ok; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    echo "FAIL pp --fastcc-time $run"
+  fi
+  rm -f time.out time.err
+  unset FASTCC_NO_SERVER
+done
 echo "pp: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

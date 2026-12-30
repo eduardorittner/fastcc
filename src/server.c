@@ -101,6 +101,8 @@ typedef struct {
   PPOptions pp;
   bool dump_macros; // -dM: the macros defined at the end, not the tokens
   bool markers;     // line markers in -E output; -P turns them off
+  bool time;        // --fastcc-time: report where the request's time went
+  u64 start_ns;     // when the request began, for --fastcc-time
 } DriverOptions;
 
 static void driver_flush(PlatformFile f, Buf *out) {
@@ -182,7 +184,15 @@ typedef struct {
   CacheSession session; // what this request has checked in the file cache
   PPDirSession dirs;    // the directories this request has checked
   PlatformFile out;     // where the output goes: req->out, or -o's file
+  u64 write_ns;         // spent writing the output, for --fastcc-time
 } DriverLex;
+
+// Writes out the request's buffered output
+static void driver_write(DriverLex *dl, Buf *out) {
+  u64 t0 = platform_time_ns();
+  driver_flush(dl->out, out);
+  dl->write_ns += platform_time_ns() - t0;
+}
 
 // A window slot: one file's job and its result
 typedef struct {
@@ -193,7 +203,11 @@ typedef struct {
   Buf err;           // diagnostics, written in input order
   const char *error; // what went wrong, or NULL
   bool hit; // came from the file cache
-  u64 bytes, tokens, lines, lex_ns, io_ns;
+  u32 cached, read; // files the job took from the cache, and read and lexed
+  u64 bytes, tokens, lines;
+  // Time this job spent, by stage: opening, reading, hashing and looking up
+  // files; lexing; preprocessing, without the loads it caused; and printing
+  u64 io_ns, lex_ns, pp_ns, print_ns;
 } DriverFile;
 
 #define DRIVER_READ_TRIES 3 // reads of a file that keeps changing meanwhile
@@ -298,17 +312,21 @@ static const char *driver_load(void *arg, const char *abs, Arena *arena,
   out->pin = NULL;
   if (!opt->no_cache) {
     const LexedFile *use = NULL;
+    u64 t0 = platform_time_ns();
     CacheResult r =
         cache_lookup(&driver_cache, &dl->session, l->ctx, abs, dl->features,
                      &use, &out->pin, &claim, &out->info);
+    l->f->io_ns += platform_time_ns() - t0;
     if (r == CACHE_NO_FILE) {
       return "cannot open";
     }
     if (use != NULL) {
       out->lexed = use;
+      l->f->cached++;
       return NULL;
     }
   }
+  l->f->read++;
   u64 mark = arena->offset;
   LexedFile lexed;
   i64 read_at;
@@ -334,6 +352,11 @@ static const char *driver_load(void *arg, const char *abs, Arena *arena,
   return NULL;
 }
 
+// Tokens pulled from the preprocessor before they are printed. Printing in
+// batches lets --fastcc-time tell preprocessing from printing with two clock
+// reads a batch, not two a token.
+#define DRIVER_PP_BATCH 256
+
 // Preprocesses one input, for -E and -dM
 static void driver_pp_file(WorkCtx *ctx, DriverFile *f) {
   DriverLex *dl = f->dl;
@@ -347,31 +370,55 @@ static void driver_pp_file(WorkCtx *ctx, DriverFile *f) {
   pp->lx = &d->lx;
   pp->idents = &driver_idents;
   pp->dirs = &dl->dirs;
-  if (pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd)) {
+  // Loads during preprocessing add to io_ns and lex_ns; what is left of the
+  // preprocessing time is the preprocessor's own
+  u64 loads = f->io_ns + f->lex_ns;
+  u64 pp_ns = 0;
+  u64 t0 = platform_time_ns();
+  bool begun = pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd);
+  u64 t1 = platform_time_ns();
+  pp_ns += t1 - t0;
+  if (begun && opt->dump_macros) {
     PPToken t;
-    if (opt->dump_macros) {
-      do {
-        pp_next(pp, &t);
-      } while (t.kind != PP_TOK_EOF);
-      pp_print_macros(pp, &f->out);
-    } else {
-      PPPrinter p = {.pp = pp,
-                     .out = &f->out,
-                     .markers = opt->markers,
-                     .inst = UINT32_MAX,
-                     .line_start = true};
-      for (;;) {
-        pp_next(pp, &t);
-        if (t.kind == PP_TOK_EOF) {
+    do {
+      pp_next(pp, &t);
+    } while (t.kind != PP_TOK_EOF);
+    u64 t2 = platform_time_ns();
+    pp_print_macros(pp, &f->out);
+    pp_ns += t2 - t1;
+    f->print_ns += platform_time_ns() - t2;
+  } else if (begun) {
+    PPPrinter p = {.pp = pp,
+                   .out = &f->out,
+                   .markers = opt->markers,
+                   .inst = UINT32_MAX,
+                   .line_start = true};
+    PPToken batch[DRIVER_PP_BATCH];
+    bool eof = false;
+    while (!eof) {
+      u64 ta = platform_time_ns();
+      u32 n = 0;
+      while (n < DRIVER_PP_BATCH) {
+        pp_next(pp, &batch[n]);
+        if (batch[n].kind == PP_TOK_EOF) {
+          eof = true;
           break;
         }
-        pp_print(&p, &t);
+        n++;
       }
-      if (!p.line_start) {
-        BufAppend(&f->out, "\n", 1);
+      u64 tb = platform_time_ns();
+      for (u32 i = 0; i < n; i++) {
+        pp_print(&p, &batch[i]);
       }
+      pp_ns += tb - ta;
+      f->print_ns += platform_time_ns() - tb;
+    }
+    if (!p.line_start) {
+      BufAppend(&f->out, "\n", 1);
     }
   }
+  u64 loaded = f->io_ns + f->lex_ns - loads;
+  f->pp_ns += pp_ns > loaded ? pp_ns - loaded : 0;
   BufAppend(&f->err, pp->diag.data, pp->diag.len);
   if (pp->errors > 0 || pp->fatal) {
     f->error = ""; // reported in its diagnostics
@@ -412,6 +459,7 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
       return;
     }
     f->hit = r == CACHE_HIT;
+    f->cached += f->hit;
   }
 
   // A file lexed here is in the job's arena; the cache keeps a copy of it
@@ -432,6 +480,7 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
       return;
     }
     use = &lexed;
+    f->read++;
     if (claim != NULL) {
       use = cache_store(&driver_cache, &dl->session, ctx, claim, &info,
                         read_at, hash, dl->features, &lexed, &pin);
@@ -442,11 +491,64 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
   ArenaTempEnd(temp);
 }
 
+// Where a request's time went, for --fastcc-time
+typedef struct {
+  u64 io, lex, pp, print;      // summed over the jobs
+  u64 setup, write, request;   // on the request's thread
+  u32 files, threads;
+  u64 cached, read; // files taken from the cache, and read and lexed
+} DriverTimes;
+
+static void driver_time_line(Buf *b, const char *name, u64 ns, u64 total,
+                             const char *note) {
+  char line[160];
+  int n;
+  if (total != 0) {
+    n = snprintf(line, sizeof(line), "  %-11s %9.2f ms %5.1f%%  %s\n", name,
+                 (double)ns / 1e6, 100.0 * (double)ns / (double)total, note);
+  } else {
+    n = snprintf(line, sizeof(line), "  %-11s %9.2f ms         %s\n", name,
+                 (double)ns / 1e6, note);
+  }
+  BufAppend(b, line, (u64)n);
+}
+
+// The report goes to stderr. The jobs' stages add up across threads, so
+// with more than one thread they can exceed the request's wall time.
+static void driver_time_report(PlatformFile err, const DriverTimes *t) {
+  Buf b;
+  BufInit(&b, 2048);
+  char head[200];
+  int n = snprintf(head, sizeof(head),
+                   "fastcc: time: %u input%s, %u thread%s; files: %llu from "
+                   "the cache, %llu read\n",
+                   t->files, t->files == 1 ? "" : "s", t->threads,
+                   t->threads == 1 ? "" : "s", (unsigned long long)t->cached,
+                   (unsigned long long)t->read);
+  BufAppend(&b, head, (u64)n);
+  u64 jobs = t->io + t->lex + t->pp + t->print;
+  driver_time_line(&b, "files", t->io, jobs,
+                   "open, stat, read, hash, cache lookups");
+  driver_time_line(&b, "lex", t->lex, jobs, "");
+  if (t->pp != 0 || t->print != 0) {
+    driver_time_line(&b, "preprocess", t->pp, jobs, "without the loads above");
+    driver_time_line(&b, "print", t->print, jobs, "-E text or -dM");
+  }
+  driver_time_line(&b, "jobs", jobs, 0, "the above, summed over threads");
+  driver_time_line(&b, "setup", t->setup, 0, "options, before the first job");
+  driver_time_line(&b, "write", t->write, 0, "output, on the request thread");
+  driver_time_line(&b, "request", t->request, 0, "wall");
+  platform_file_write(err, b.data, b.len);
+  BufRelease(&b);
+}
+
 static void driver_lex_start(WorkCtx *ctx, DriverFile *f, u32 input) {
   f->input = input;
   f->error = NULL;
   f->hit = false;
-  f->bytes = f->tokens = f->lines = f->lex_ns = f->io_ns = 0;
+  f->bytes = f->tokens = f->lines = 0;
+  f->cached = f->read = 0;
+  f->io_ns = f->lex_ns = f->pp_ns = f->print_ns = 0;
   BufReset(&f->out);
   BufReset(&f->err);
   work_submit(ctx->pool, ctx, &f->group, WORK_JOB, driver_lex_file, f);
@@ -487,7 +589,8 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
 
   i32 status = 0;
   u64 bytes = 0, tokens = 0, lines = 0, files_ok = 0, hits = 0;
-  u64 lex_ns = 0, io_ns = 0; // summed over the jobs
+  u64 lex_ns = 0, io_ns = 0, pp_ns = 0, print_ns = 0; // summed over the jobs
+  u64 cached = 0, read = 0;
   u64 t0 = platform_time_ns();
   u32 next = 0;
   for (; next < window; next++) {
@@ -497,7 +600,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
     DriverFile *f = &files[i % window];
     work_wait(ctx, &f->group);
     if (f->err.len > 0) {
-      driver_flush(dl->out, &out); // keep the output before its diagnostics
+      driver_write(dl, &out); // keep the output before its diagnostics
       platform_file_write(req->err, f->err.data, f->err.len);
     }
     if (f->error != NULL) {
@@ -515,12 +618,16 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
       if (f->out.len > 0) {
         BufAppend(&out, f->out.data, f->out.len);
         if (out.len >= DRIVER_OUT_FLUSH) {
-          driver_flush(dl->out, &out);
+          driver_write(dl, &out);
         }
       }
     }
     lex_ns += f->lex_ns;
     io_ns += f->io_ns;
+    pp_ns += f->pp_ns;
+    print_ns += f->print_ns;
+    cached += f->cached;
+    read += f->read;
     if (next < count) {
       driver_lex_start(ctx, f, next++);
     }
@@ -543,8 +650,22 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
                      (unsigned long long)cache_bytes(&driver_cache));
     BufAppend(&out, line, (u64)n);
   }
-  driver_flush(dl->out, &out);
+  driver_write(dl, &out);
   BufRelease(&out);
+  if (opt->time) {
+    DriverTimes times = {.io = io_ns,
+                         .lex = lex_ns,
+                         .pp = pp_ns,
+                         .print = print_ns,
+                         .setup = t0 - opt->start_ns,
+                         .write = dl->write_ns,
+                         .request = platform_time_ns() - opt->start_ns,
+                         .files = count,
+                         .threads = threads,
+                         .cached = cached,
+                         .read = read};
+    driver_time_report(req->err, &times);
+  }
   pp_dir_session_end(&dl->dirs);
   cache_session_end(&dl->session);
   for (u32 k = 0; k < window; k++) {
@@ -681,6 +802,7 @@ static void driver_pp_release(DriverPP *p) {
 
 // Runs a request on a thread of the work pool, ctx being its context
 i32 driver_run(Request *req, WorkCtx *ctx) {
+  u64 start_ns = platform_time_ns();
   Arena *arena = ctx->arena;
   // TODO: not use strcmp
   if (req->argc < 2) {
@@ -695,7 +817,8 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
                        .memory = false,
                        .jobs = 0,
                        .no_cache = false,
-                       .markers = true};
+                       .markers = true,
+                       .start_ns = start_ns};
   DriverPP pp = {0};
   Buf *pp_bufs[] = {&pp.dirs,   &pp.quote,      &pp.angled,  &pp.system,
                     &pp.after,  &pp.predefines, &pp.includes};
@@ -826,6 +949,8 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
         goto done;
       }
       opt.window = n;
+    } else if (strcmp(arg, "--fastcc-time") == 0) {
+      opt.time = true;
     } else if (strcmp(arg, "--fastcc-no-cache") == 0) {
       opt.no_cache = true; // measures the lexer, not the cache
     } else if (strncmp(arg, "--fastcc-jobs=", 14) == 0) {

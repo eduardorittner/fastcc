@@ -116,7 +116,27 @@ static bool main_connect(PlatformSocket *out) {
   }
 }
 
+static int main_run(int argc, char **argv);
+
+// --fastcc-time adds the whole process's time to the request's report: its
+// startup, and in a client, connecting and waiting on the server
 int main(int argc, char **argv) {
+  u64 start = platform_time_ns();
+  int status = main_run(argc, argv);
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--fastcc-time") == 0) {
+      char line[96];
+      int n = snprintf(line, sizeof(line), "  %-11s %9.2f ms         %s\n",
+                       "process", (double)(platform_time_ns() - start) / 1e6,
+                       "wall, from main to exit");
+      platform_file_write(platform_std_file(PLATFORM_STDERR), line, (u64)n);
+      break;
+    }
+  }
+  return status;
+}
+
+static int main_run(int argc, char **argv) {
   Arena *arena = ArenaNew(MAIN_ARENA);
   Request req;
   bool have_cwd = main_request(&req, argc, argv, arena);
