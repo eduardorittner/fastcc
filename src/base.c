@@ -567,6 +567,14 @@ typedef struct {
   u64 handle; // a file descriptor on POSIX, a HANDLE on Windows
 } PlatformFile;
 
+typedef struct {
+  u64 device;
+  u64 inode;
+  u64 size;
+  i64 modified_ns; // since 1970, UTC
+  i64 changed_ns;  // the last change to contents or metadata
+} PlatformFileInfo;
+
 typedef enum {
   PLATFORM_STDIN = 0,
   PLATFORM_STDOUT = 1,
@@ -646,6 +654,38 @@ static bool platform_posix_file_size(PlatformFile file, u64 *size) {
     return false;
   }
   *size = (u64)st.st_size;
+  return true;
+}
+
+static void platform_posix_info_from_stat(const struct stat *st,
+                                          PlatformFileInfo *out) {
+#if defined(__APPLE__)
+  struct timespec m = st->st_mtimespec, c = st->st_ctimespec;
+#else
+  struct timespec m = st->st_mtim, c = st->st_ctim;
+#endif
+  out->device = (u64)st->st_dev;
+  out->inode = (u64)st->st_ino;
+  out->size = (u64)st->st_size;
+  out->modified_ns = (i64)m.tv_sec * 1000000000 + m.tv_nsec;
+  out->changed_ns = (i64)c.tv_sec * 1000000000 + c.tv_nsec;
+}
+
+static bool platform_posix_file_info(PlatformFile file, PlatformFileInfo *out) {
+  struct stat st;
+  if (fstat((int)file.handle, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  platform_posix_info_from_stat(&st, out);
+  return true;
+}
+
+static bool platform_posix_path_info(const char *path, PlatformFileInfo *out) {
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    return false;
+  }
+  platform_posix_info_from_stat(&st, out);
   return true;
 }
 
@@ -768,6 +808,43 @@ static bool platform_win32_file_size(PlatformFile file, u64 *size) {
   return true;
 }
 
+// Windows times count 100 ns steps from 1601
+static i64 platform_win32_unix_ns(LARGE_INTEGER t) {
+  return (t.QuadPart - 116444736000000000LL) * 100;
+}
+
+static bool platform_win32_file_info(PlatformFile file, PlatformFileInfo *out) {
+  HANDLE h = (HANDLE)(uintptr_t)file.handle;
+  BY_HANDLE_FILE_INFORMATION info;
+  FILE_BASIC_INFO basic;
+  if (GetFileType(h) != FILE_TYPE_DISK ||
+      !GetFileInformationByHandle(h, &info) ||
+      (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ||
+      !GetFileInformationByHandleEx(h, FileBasicInfo, &basic,
+                                    sizeof(basic))) {
+    return false;
+  }
+  out->device = info.dwVolumeSerialNumber;
+  out->inode = (u64)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+  out->size = (u64)info.nFileSizeHigh << 32 | info.nFileSizeLow;
+  out->modified_ns = platform_win32_unix_ns(basic.LastWriteTime);
+  out->changed_ns = platform_win32_unix_ns(basic.ChangeTime);
+  return true;
+}
+
+static bool platform_win32_path_info(const char *path, PlatformFileInfo *out) {
+  HANDLE h = CreateFileA(path, FILE_READ_ATTRIBUTES,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+  bool ok = platform_win32_file_info((PlatformFile){.handle = (u64)(uintptr_t)h},
+                                     out);
+  CloseHandle(h);
+  return ok;
+}
+
 static PlatformFile platform_win32_std_file(PlatformStdFile which) {
   DWORD id = which == PLATFORM_STDIN    ? STD_INPUT_HANDLE
              : which == PLATFORM_STDOUT ? STD_OUTPUT_HANDLE
@@ -871,6 +948,40 @@ bool platform_file_size(PlatformFile file, u64 *size) {
 #else
 #error "unsupported OS"
 #endif
+}
+
+// What identifies a regular file's contents without reading them: where it
+// is, its size and its times. Two equal fingerprints mean unchanged contents,
+// unless both writes fell within one timestamp step; the change time cannot
+// be set by programs, unlike the modification time.
+//
+// Returns false for anything but a regular file, and on errors.
+bool platform_file_info(PlatformFile file, PlatformFileInfo *out) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_file_info(file, out);
+#elif defined(_WIN32)
+  return platform_win32_file_info(file, out);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// platform_file_info for a path, following links, without opening the file
+bool platform_path_info(const char *path, PlatformFileInfo *out) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_path_info(path, out);
+#elif defined(_WIN32)
+  return platform_win32_path_info(path, out);
+#else
+#error "unsupported OS"
+#endif
+}
+
+static inline bool platform_file_info_equal(const PlatformFileInfo *a,
+                                            const PlatformFileInfo *b) {
+  return a->device == b->device && a->inode == b->inode &&
+         a->size == b->size && a->modified_ns == b->modified_ns &&
+         a->changed_ns == b->changed_ns;
 }
 
 // The process's own standard input, output or error. Closing it is allowed.
@@ -990,6 +1101,12 @@ static u64 platform_posix_time_ns(void) {
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
+}
+
+static i64 platform_posix_wall_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return (i64)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
 static void platform_posix_sleep_ns(u64 ns) {
@@ -1204,6 +1321,15 @@ static u64 platform_win32_time_ns(void) {
   return c / f * 1000000000u + c % f * 1000000000u / f;
 }
 
+static i64 platform_win32_wall_ns(void) {
+  FILETIME ft;
+  GetSystemTimePreciseAsFileTime(&ft);
+  LARGE_INTEGER t;
+  t.LowPart = ft.dwLowDateTime;
+  t.HighPart = (LONG)ft.dwHighDateTime;
+  return platform_win32_unix_ns(t);
+}
+
 static void platform_win32_sleep_ns(u64 ns) { Sleep((DWORD)(ns / 1000000u)); }
 
 static u64 platform_win32_process_id(void) {
@@ -1257,6 +1383,18 @@ u32 platform_cpu_count(void) {
   return platform_posix_cpu_count();
 #elif defined(_WIN32)
   return platform_win32_cpu_count();
+#else
+#error "unsupported OS"
+#endif
+}
+
+// Calendar time in nanoseconds since 1970, UTC, to compare with file times.
+// It can jump, so intervals use platform_time_ns.
+i64 platform_wall_ns(void) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_wall_ns();
+#elif defined(_WIN32)
+  return platform_win32_wall_ns();
 #else
 #error "unsupported OS"
 #endif
@@ -2296,6 +2434,123 @@ void BufRelease(Buf *b) {
 }
 
 // --------------------------------------
+// Hashing
+//
+// A 128-bit hash of a byte stream, fed in pieces of any size, which names
+// file contents in caches: two files with the same hash are taken to be the
+// same. It is not meant to resist inputs made to collide. Four 64-bit lanes
+// take 32 bytes at a time, as xxHash64 does, and two different mixes of the
+// lanes, the tail and the length give the two halves. It runs at several GB/s,
+// well past the lexer.
+
+#define HASH_P1 0x9E3779B185EBCA87ull
+#define HASH_P2 0xC2B2AE3D27D4EB4Full
+#define HASH_P3 0x165667B19E3779F9ull
+#define HASH_P4 0x85EBCA77C2B2AE63ull
+#define HASH_P5 0x27D4EB2F165667C5ull
+
+typedef struct {
+  u64 lo, hi;
+} Hash128;
+
+typedef struct {
+  u64 lane[4];
+  u64 total;   // bytes fed
+  u8 tail[32]; // bytes not yet in a full stripe
+  u32 tail_len;
+} HashState;
+
+static inline u64 hash_rotl(u64 x, u32 r) { return x << r | x >> (64 - r); }
+
+static inline u64 hash_round(u64 acc, u64 input) {
+  acc += input * HASH_P2;
+  return hash_rotl(acc, 31) * HASH_P1;
+}
+
+static inline u64 hash_avalanche(u64 h) {
+  h ^= h >> 33;
+  h *= HASH_P2;
+  h ^= h >> 29;
+  h *= HASH_P3;
+  return h ^ h >> 32;
+}
+
+static inline bool hash_equal(Hash128 a, Hash128 b) {
+  return a.lo == b.lo && a.hi == b.hi;
+}
+
+void hash_init(HashState *h) {
+  memset(h, 0, sizeof(*h));
+  h->lane[0] = HASH_P1 + HASH_P2;
+  h->lane[1] = HASH_P2;
+  h->lane[2] = 0;
+  h->lane[3] = (u64)0 - HASH_P1;
+}
+
+static inline void hash_stripe(HashState *h, const u8 *p) {
+  h->lane[0] = hash_round(h->lane[0], load_u64_le(p));
+  h->lane[1] = hash_round(h->lane[1], load_u64_le(p + 8));
+  h->lane[2] = hash_round(h->lane[2], load_u64_le(p + 16));
+  h->lane[3] = hash_round(h->lane[3], load_u64_le(p + 24));
+}
+
+void hash_update(HashState *h, const void *data, u64 len) {
+  const u8 *p = data;
+  h->total += len;
+  if (h->tail_len > 0) {
+    u64 take = 32 - h->tail_len < len ? 32 - h->tail_len : len;
+    memcpy(h->tail + h->tail_len, p, take);
+    h->tail_len += (u32)take;
+    p += take;
+    len -= take;
+    if (h->tail_len < 32) {
+      return;
+    }
+    hash_stripe(h, h->tail);
+    h->tail_len = 0;
+  }
+  while (len >= 32) {
+    hash_stripe(h, p);
+    p += 32;
+    len -= 32;
+  }
+  memcpy(h->tail, p, len);
+  h->tail_len = (u32)len;
+}
+
+// One half of the result, from the lanes taken in the order given
+static u64 hash_half(const HashState *h, u32 a, u32 b, u32 c, u32 d, u64 seed) {
+  u64 x = hash_rotl(h->lane[a], 1) + hash_rotl(h->lane[b], 7) +
+          hash_rotl(h->lane[c], 12) + hash_rotl(h->lane[d], 18);
+  for (u32 i = 0; i < 4; i++) {
+    x = (x ^ hash_round(0, h->lane[(a + i) & 3])) * HASH_P1 + HASH_P4;
+  }
+  x += h->total ^ seed;
+  u32 i = 0;
+  for (; i + 8 <= h->tail_len; i += 8) {
+    x ^= hash_round(0, load_u64_le(h->tail + i));
+    x = hash_rotl(x, 27) * HASH_P1 + HASH_P4;
+  }
+  for (; i < h->tail_len; i++) {
+    x ^= h->tail[i] * HASH_P5;
+    x = hash_rotl(x, 11) * HASH_P1;
+  }
+  return hash_avalanche(x);
+}
+
+Hash128 hash_final(const HashState *h) {
+  return (Hash128){.lo = hash_half(h, 0, 1, 2, 3, 0),
+                   .hi = hash_half(h, 2, 3, 0, 1, HASH_P5)};
+}
+
+Hash128 hash_bytes(const void *data, u64 len) {
+  HashState h;
+  hash_init(&h);
+  hash_update(&h, data, len);
+  return hash_final(&h);
+}
+
+// --------------------------------------
 // File streams
 //
 // A file stream reads a file through a window that refills as the reader
@@ -2305,6 +2560,9 @@ void BufRelease(Buf *b) {
 // scanner can stop on a zero byte instead of checking bounds. On a zero byte it
 // compares its position with data + len to tell the end of the window from a
 // zero byte inside the file.
+//
+// The stream hashes every byte it reads, so whoever reads a file to its end
+// also has the hash of its contents, from FileStreamHash.
 //
 // A refill keeps the bytes from a position the caller gives, such as the start
 // of the token being scanned, and moves them to the front of the window. The
@@ -2331,6 +2589,7 @@ typedef struct {
   u64 base;     // file offset of data[0]
   bool eof;     // the file has no bytes past the window
   bool error;   // a read failed; eof is set too
+  HashState hash; // of every byte read so far
 } FileStream;
 
 // Keeps the bytes from keep to the end of the valid data, moves them to the
@@ -2366,6 +2625,7 @@ bool FileStreamRefill(FileStream *s, u8 *keep) {
       s->error = n < 0;
       break;
     }
+    hash_update(&s->hash, s->data + s->len, (u64)n);
     s->len += (u64)n;
   }
 
@@ -2384,6 +2644,7 @@ void FileStreamOpenFile(FileStream *s, PlatformFile file, Arena *window_arena,
   s->arena = window_arena;
   s->arena_start = window_arena->offset;
   s->sized = platform_file_size(file, &s->size);
+  hash_init(&s->hash);
   s->cap = window;
   s->data = ArenaPush(s->arena, window + FILE_STREAM_PAD, FILE_STREAM_PAD);
   FileStreamRefill(s, s->data);
@@ -2401,6 +2662,9 @@ bool FileStreamOpen(FileStream *s, const char *path, Arena *window_arena,
   s->owns_file = true;
   return true;
 }
+
+// The hash of the whole file, once the stream has reached its end
+Hash128 FileStreamHash(const FileStream *s) { return hash_final(&s->hash); }
 
 // Frees the window, so the arena's next stream reuses its pages
 void FileStreamClose(FileStream *s) {
@@ -2558,6 +2822,23 @@ void work_submit(WorkPool *pool, WorkCtx *self, WorkGroup *group,
   if (priority == WORK_JOB) {
     platform_cond_signal(&pool->cond);
   } else {
+    platform_cond_broadcast(&pool->cond);
+  }
+  platform_mutex_unlock(&pool->mutex);
+}
+
+// Counts n more unfinished pieces of work in group that are not work items:
+// work a thread does itself while others may wait for it, such as building a
+// cache entry. Each piece ends with work_group_done.
+void work_group_add(WorkPool *pool, WorkGroup *group, u32 n) {
+  platform_mutex_lock(&pool->mutex);
+  group->pending += n;
+  platform_mutex_unlock(&pool->mutex);
+}
+
+void work_group_done(WorkPool *pool, WorkGroup *group) {
+  platform_mutex_lock(&pool->mutex);
+  if (--group->pending == 0) {
     platform_cond_broadcast(&pool->cond);
   }
   platform_mutex_unlock(&pool->mutex);

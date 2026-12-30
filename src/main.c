@@ -15,6 +15,7 @@
 #include "base.c"
 #include "unicode.c"
 #include "lex.c"
+#include "cache.c"
 #include "server.c"
 #include "client.c"
 

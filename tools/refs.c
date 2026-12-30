@@ -56,6 +56,7 @@ typedef struct {
   u64 run_ns;  // summed over batches, from fastcc's first job to its last
   u64 wall_ns; // summed over batches, as seen from here
   u64 threads;
+  u64 hits; // files that came from the server's cache
 } Stats;
 
 static void refs_print(const char *s) {
@@ -157,19 +158,23 @@ static u64 refs_field(const char *out, const char *name) {
 // Runs fastcc over all files once, in batches. Returns false if any batch
 // fails.
 static bool refs_measure(Arena *arena, const char *fastcc, const char *std,
-                         char **files, u64 count, Stats *st) {
+                         bool no_cache, char **files, u64 count, Stats *st) {
   memset(st, 0, sizeof(*st));
   char std_arg[32];
   snprintf(std_arg, sizeof(std_arg), "-std=%s", std);
   for (u64 at = 0; at < count; at += REFS_BATCH) {
     u64 n = count - at < REFS_BATCH ? count - at : REFS_BATCH;
     ArenaTemp temp = ArenaTempBegin(arena);
-    char **argv = ArenaPush(arena, sizeof(char *) * (n + 4), 8);
-    argv[0] = (char *)fastcc;
-    argv[1] = "--fastcc-lex-bench";
-    argv[2] = std_arg;
-    memcpy(argv + 3, files + at, sizeof(char *) * n);
-    argv[n + 3] = NULL;
+    char **argv = ArenaPush(arena, sizeof(char *) * (n + 5), 8);
+    u32 k = 0;
+    argv[k++] = (char *)fastcc;
+    argv[k++] = "--fastcc-lex-bench";
+    argv[k++] = std_arg;
+    if (no_cache) {
+      argv[k++] = "--fastcc-no-cache";
+    }
+    memcpy(argv + k, files + at, sizeof(char *) * n);
+    argv[n + k] = NULL;
     u8 *out = ArenaPush(arena, REFS_OUT_CAP + 1, 1);
     u64 out_len = 0;
     i32 status;
@@ -191,27 +196,33 @@ static bool refs_measure(Arena *arena, const char *fastcc, const char *std,
     st->io_ns += refs_field(text, "io_ns ");
     st->run_ns += refs_field(text, "wall_ns ");
     st->threads = refs_field(text, "threads ");
+    st->hits += refs_field(text, "hits ");
     ArenaTempEnd(temp);
   }
   return true;
 }
 
-// "lex ms" and "io ms" add up every thread's time, and "MiB/s" and "Mtok/s"
-// are one thread's speed over lexing alone. "run ms" is the time fastcc took
-// with all its threads, and "run MiB/s" the speed over it. "wall ms" adds
-// starting the process and talking to the server.
+// "hits" counts files that came from the server's cache, in the run with the
+// best "run ms". "lex ms" and "io ms" add up every thread's time, and "MiB/s"
+// and "Mtok/s" are one thread's lexing speed, shown when no file was a hit. "run ms" is the time fastcc took with all its threads, and "run
+// MiB/s" the speed over it. "wall ms" adds starting the process and talking
+// to the server.
 static void refs_row(const char *name, const Stats *st) {
   double mib = (double)st->bytes / (1024.0 * 1024.0);
   double lex_s = (double)st->lex_ns / 1e9;
   double run_s = (double)st->run_ns / 1e9;
+  // With hits, the time covers only some of the files, so no speed is shown
+  char speed[32] = "     -      -";
+  if (st->lex_ns > 0 && st->hits == 0) {
+    snprintf(speed, sizeof(speed), "%6.0f %6.1f", mib / lex_s,
+             (double)st->tokens / lex_s / 1e6);
+  }
   char line[256];
   snprintf(line, sizeof(line),
-           "%-9s %6llu %7.2f %10llu %8.2f %8.2f %6.0f %6.1f %7.2f %9.0f "
-           "%8.2f\n",
-           name, (unsigned long long)st->files, mib,
-           (unsigned long long)st->tokens, lex_s * 1e3,
-           (double)st->io_ns / 1e6, mib / lex_s,
-           (double)st->tokens / lex_s / 1e6, run_s * 1e3, mib / run_s,
+           "%-9s %6llu %6llu %7.2f %10llu %8.2f %8.2f %s %7.2f %9.0f %8.2f\n",
+           name, (unsigned long long)st->files, (unsigned long long)st->hits,
+           mib, (unsigned long long)st->tokens, lex_s * 1e3,
+           (double)st->io_ns / 1e6, speed, run_s * 1e3, mib / run_s,
            (double)st->wall_ns / 1e6);
   refs_print(line);
 }
@@ -221,6 +232,7 @@ int main(int argc, char **argv) {
   const char *fastcc = "build/release/fastcc";
   u32 runs = 5;
   bool fetch_only = false;
+  bool no_cache = false; // lex every file, ignoring the server's cache
   bool wanted[PROJECT_COUNT];
   bool any_named = false;
   memset(wanted, 0, sizeof(wanted));
@@ -232,6 +244,8 @@ int main(int argc, char **argv) {
       if (runs == 0) {
         runs = 1;
       }
+    } else if (strcmp(argv[i], "--no-cache") == 0) {
+      no_cache = true;
     } else if (strcmp(argv[i], "--fetch-only") == 0) {
       fetch_only = true;
     } else {
@@ -259,9 +273,9 @@ int main(int argc, char **argv) {
   char line[512];
   if (!fetch_only) {
     snprintf(line, sizeof(line),
-             "%-9s %6s %7s %10s %8s %8s %6s %6s %7s %9s %8s\n", "project",
-             "files", "MiB", "tokens", "lex ms", "io ms", "MiB/s", "Mtok/s",
-             "run ms", "run MiB/s", "wall ms");
+             "%-9s %6s %6s %7s %10s %8s %8s %6s %6s %7s %9s %8s\n",
+             "project", "files", "hits", "MiB", "tokens", "lex ms", "io ms",
+             "MiB/s", "Mtok/s", "run ms", "run MiB/s", "wall ms");
     refs_print(line);
   }
   for (u32 p = 0; p < PROJECT_COUNT; p++) {
@@ -290,14 +304,18 @@ int main(int argc, char **argv) {
     bool ok = true;
     for (u32 r = 0; r < runs && ok; r++) {
       Stats st;
-      ok = refs_measure(arena, fastcc, PROJECTS[p].std, files, count, &st);
+      ok = refs_measure(arena, fastcc, PROJECTS[p].std, no_cache, files, count,
+                        &st);
       // Each time column keeps its own best run
       if (ok && r == 0) {
         best = st;
       } else if (ok) {
         best.lex_ns = st.lex_ns < best.lex_ns ? st.lex_ns : best.lex_ns;
         best.io_ns = st.io_ns < best.io_ns ? st.io_ns : best.io_ns;
-        best.run_ns = st.run_ns < best.run_ns ? st.run_ns : best.run_ns;
+        if (st.run_ns < best.run_ns) {
+          best.run_ns = st.run_ns;
+          best.hits = st.hits;
+        }
         best.wall_ns = st.wall_ns < best.wall_ns ? st.wall_ns : best.wall_ns;
       }
     }
@@ -317,6 +335,7 @@ int main(int argc, char **argv) {
     total.io_ns += best.io_ns;
     total.run_ns += best.run_ns;
     total.threads = best.threads;
+    total.hits += best.hits;
     total.wall_ns += best.wall_ns;
   }
   if (!fetch_only && total.files > 0) {

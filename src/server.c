@@ -96,6 +96,7 @@ typedef struct {
   u64 window;  // the file stream's first window
   bool memory; // read each file whole and lex it from memory
   u32 jobs;    // files in flight at once, or 0 for 8 per thread
+  bool no_cache; // lex every file, neither using nor filling the cache
 } DriverOptions;
 
 static void driver_flush(PlatformFile f, Buf *out) {
@@ -133,9 +134,16 @@ static void driver_error(Request *req, const char *what, const char *arg) {
 #define DRIVER_WINDOW_PER_THREAD 8
 
 static IdentTable driver_idents;
+static FileCache driver_cache;
 
 // Sets up what every request shares. Runs once, before any request.
-bool driver_init(void) { return ident_table_init(&driver_idents); }
+bool driver_init(void) {
+  if (!ident_table_init(&driver_idents)) {
+    return false;
+  }
+  cache_init(&driver_cache);
+  return true;
+}
 
 typedef struct {
   IdentCache idents;
@@ -175,8 +183,69 @@ typedef struct {
   WorkGroup group;
   Buf out;           // the dump, for the dump actions
   const char *error; // what went wrong, or NULL
+  bool hit; // came from the file cache
   u64 bytes, tokens, lines, lex_ns, io_ns;
 } DriverFile;
+
+#define DRIVER_READ_TRIES 3 // reads of a file that keeps changing meanwhile
+
+// Reads and lexes path into out, fingerprinting the open file before and
+// after, and reading again if it changed meanwhile. Fills *info, *read_at and
+// *hash for the cache. Returns NULL on success, or what went wrong.
+static const char *driver_read_lex(DriverLocal *d, const DriverOptions *opt,
+                                   const char *path,
+                                   Arena *out, LexedFile *lexed,
+                                   PlatformFileInfo *info, i64 *read_at,
+                                   Hash128 *hash, DriverFile *f) {
+  u64 mark = out->offset;
+  for (u32 attempt = 0; attempt < DRIVER_READ_TRIES; attempt++) {
+    ArenaPopTo(out, mark);
+    u64 t0 = platform_time_ns();
+    *read_at = platform_wall_ns();
+    PlatformFile file;
+    if (!platform_file_open(path, &file)) {
+      return "cannot open";
+    }
+    if (!platform_file_info(file, info)) {
+      platform_file_close(file);
+      return "not a regular file";
+    }
+    FileStream s;
+    FileStreamOpenFile(&s, file, d->window_arena, opt->window);
+    s.owns_file = true;
+    u64 t1 = platform_time_ns();
+    LexFileResult r;
+    if (opt->memory) {
+      // The whole file in the window, for lex_text: tests compare it with
+      // lex_file
+      while (!s.eof) {
+        FileStreamRefill(&s, s.data);
+      }
+      r = s.error ? LEX_FILE_READ_ERROR
+          : lex_text(&d->lx, s.data, s.len, true, out, lexed)
+              ? LEX_FILE_OK
+              : LEX_FILE_TOO_LARGE;
+    } else {
+      r = lex_file(&d->lx, &s, out, lexed);
+    }
+    u64 t2 = platform_time_ns();
+    PlatformFileInfo after;
+    bool same = platform_file_info(file, &after) &&
+                platform_file_info_equal(info, &after);
+    *hash = FileStreamHash(&s);
+    FileStreamClose(&s);
+    u64 t3 = platform_time_ns();
+    f->io_ns += (t1 - t0) + (t3 - t2);
+    f->lex_ns += t2 - t1;
+    if (r != LEX_FILE_OK) {
+      return r == LEX_FILE_TOO_LARGE ? "file over 4 GiB" : "cannot read";
+    }
+    if (same) {
+      return NULL;
+    }
+  }
+  return "file kept changing while read";
+}
 
 static void driver_lex_file(WorkCtx *ctx, void *arg) {
   DriverFile *f = arg;
@@ -191,43 +260,59 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
     f->error = "path too long";
     return;
   }
-  ArenaTemp temp = ArenaTempBegin(ctx->arena);
-  u64 t0 = platform_time_ns();
-  FileStream s;
-  if (!FileStreamOpen(&s, path, d->window_arena, opt->window)) {
-    ArenaTempEnd(temp);
-    f->error = "cannot open";
-    return;
-  }
-  u64 t1 = platform_time_ns();
-  LexedFile lexed;
-  LexFileResult r;
-  if (opt->memory) {
-    // The whole file in the window, for lex_text: tests compare it with
-    // lex_file
-    while (!s.eof) {
-      FileStreamRefill(&s, s.data);
+
+  const LexedFile *use = NULL;
+  CachePath *claim = NULL;
+  if (!opt->no_cache) {
+    u64 t0 = platform_time_ns();
+    CacheResult r =
+        cache_lookup(&driver_cache, ctx, path, dl->features, &use, &claim);
+    f->io_ns += platform_time_ns() - t0;
+    if (r == CACHE_NO_FILE) {
+      f->error = "cannot open";
+      return;
     }
-    r = s.error ? LEX_FILE_READ_ERROR
-        : lex_text(&d->lx, s.data, s.len, true, ctx->arena, &lexed)
-            ? LEX_FILE_OK
-            : LEX_FILE_TOO_LARGE;
-  } else {
-    r = lex_file(&d->lx, &s, ctx->arena, &lexed);
+    f->hit = r == CACHE_HIT;
   }
-  u64 t2 = platform_time_ns();
-  FileStreamClose(&s);
-  u64 t3 = platform_time_ns();
-  f->io_ns = (t1 - t0) + (t3 - t2);
-  f->lex_ns = t2 - t1;
-  if (r != LEX_FILE_OK) {
-    ArenaTempEnd(temp);
-    f->error = r == LEX_FILE_TOO_LARGE ? "file over 4 GiB" : "cannot read";
-    return;
+
+  // A file the cache may keep goes into the thread's cache arena, which this
+  // job pops back to mark if the cache does not keep it
+  ArenaTemp temp = ArenaTempBegin(ctx->arena);
+  Arena *keep = cache_arena(ctx);
+  u64 mark = keep->offset;
+  bool kept = false;
+  if (use == NULL) {
+    bool cacheable = claim != NULL && cache_has_room(&driver_cache, 0);
+    Arena *out = cacheable ? keep : ctx->arena;
+    LexedFile lexed;
+    PlatformFileInfo info;
+    i64 read_at;
+    Hash128 hash;
+    const char *error = driver_read_lex(d, opt, path, out, &lexed, &info,
+                                        &read_at, &hash, f);
+    if (error != NULL) {
+      if (claim != NULL) {
+        cache_abandon(&driver_cache, ctx, claim);
+      }
+      ArenaPopTo(keep, mark);
+      ArenaTempEnd(temp);
+      f->error = error;
+      return;
+    }
+    use = &lexed;
+    if (claim != NULL) {
+      use = cache_store(&driver_cache, ctx, claim, &info, read_at, hash,
+                        dl->features, &lexed,
+                        cacheable ? keep->offset - mark : UINT64_MAX, &kept);
+    }
+    if (use != &lexed && !kept) {
+      ArenaPopTo(keep, mark); // an equal file was cached already
+    }
   }
-  f->bytes = lexed.size;
-  f->tokens = lexed.token_count;
-  f->lines = lexed.line_count;
+
+  f->bytes = use->size;
+  f->tokens = use->token_count;
+  f->lines = use->line_count;
   if (opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS) {
     if (dl->count > 1) {
       BufAppend(&f->out, "# ", 2);
@@ -235,11 +320,14 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
       BufAppend(&f->out, "\n", 1);
     }
     if (opt->action == DRIVER_DUMP) {
-      lex_dump(&lexed, &driver_idents, &f->out);
+      lex_dump(use, &driver_idents, &f->out);
     } else {
-      lex_dump_tokens(&lexed, &driver_idents, &dl->keywords, &dl->lits,
+      lex_dump_tokens(use, &driver_idents, &dl->keywords, &dl->lits,
                       &d->scratch, &f->out);
     }
+  }
+  if (!kept && keep->offset > mark) {
+    ArenaPopTo(keep, mark);
   }
   ArenaTempEnd(temp);
 }
@@ -247,6 +335,7 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
 static void driver_lex_start(WorkCtx *ctx, DriverFile *f, u32 input) {
   f->input = input;
   f->error = NULL;
+  f->hit = false;
   f->bytes = f->tokens = f->lines = f->lex_ns = f->io_ns = 0;
   BufReset(&f->out);
   work_submit(ctx->pool, ctx, &f->group, WORK_JOB, driver_lex_file, f);
@@ -281,7 +370,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
   BufInit(&out, DRIVER_OUT_RESERVE);
 
   i32 status = 0;
-  u64 bytes = 0, tokens = 0, lines = 0, files_ok = 0;
+  u64 bytes = 0, tokens = 0, lines = 0, files_ok = 0, hits = 0;
   u64 lex_ns = 0, io_ns = 0; // summed over the jobs
   u64 t0 = platform_time_ns();
   u32 next = 0;
@@ -296,6 +385,7 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
       status = 1;
     } else {
       files_ok++;
+      hits += f->hit;
       bytes += f->bytes;
       tokens += f->tokens;
       lines += f->lines;
@@ -319,12 +409,13 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
     int n = snprintf(line, sizeof(line),
                      "files %llu bytes %llu tokens %llu lines %llu "
                      "identifiers %u lex_ns %llu io_ns %llu wall_ns %llu "
-                     "threads %u\n",
+                     "threads %u hits %llu\n",
                      (unsigned long long)files_ok, (unsigned long long)bytes,
                      (unsigned long long)tokens, (unsigned long long)lines,
                      ident_count(&driver_idents),
                      (unsigned long long)lex_ns, (unsigned long long)io_ns,
-                     (unsigned long long)wall_ns, threads);
+                     (unsigned long long)wall_ns, threads,
+                     (unsigned long long)hits);
     BufAppend(&out, line, (u64)n);
   }
   driver_flush(req->out, &out);
@@ -351,7 +442,8 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
                        .dialect = {.version = STD_C17, .gnu = true},
                        .window = FILE_STREAM_WINDOW,
                        .memory = false,
-                       .jobs = 0};
+                       .jobs = 0,
+                       .no_cache = false};
   for (u32 i = 1; i < req->argc; i++) {
     const char *arg = req->argv[i];
     if (strcmp(arg, "--version") == 0) {
@@ -389,6 +481,8 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
         return 1;
       }
       opt.window = n;
+    } else if (strcmp(arg, "--fastcc-no-cache") == 0) {
+      opt.no_cache = true; // measures the lexer, not the cache
     } else if (strncmp(arg, "--fastcc-jobs=", 14) == 0) {
       // Fewer jobs in flight measure how lexing scales with threads
       char *end;
