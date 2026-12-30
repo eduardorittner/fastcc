@@ -13,7 +13,14 @@ set -eu
 cd "$(dirname "$0")/.."
 
 make CFLAGS_EXTRA=-Werror build/release/fastcc build/tools/refs
-build/tools/refs --fetch-only
+fetched=$(build/tools/refs --fetch-only)
+printf '%s' "$fetched"
+# The server's cache reads again any file changed within the last 2 seconds,
+# whose timestamps cannot yet tell later writes apart, so freshly fetched
+# files would never hit in the runs that follow at once
+case $fetched in
+*fetching*) sleep 3 ;;
+esac
 
 [ $# -eq 0 ] && set -- --runs 5
 out=$(mktemp)
