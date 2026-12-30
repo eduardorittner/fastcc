@@ -1185,6 +1185,11 @@ static bool pp_has_spell(u8 kind) {
 }
 
 // The bytes of a token's spelling, *len of them
+// An empty internal string: a zero length, then the terminator. A plain
+// "" has no length before it for StrLen to read.
+static const u8 pp_empty_str[5] = {0};
+#define PP_EMPTY_STR (pp_empty_str + 4)
+
 static const u8 *pp_spelling(const PP *pp, const PPToken *t, u32 *len) {
   if (t->kind == TOK_IDENT) {
     const u8 *name = ident_name(pp->idents, t->payload);
@@ -2776,7 +2781,7 @@ static void pp_emit_pragma(PP *pp, const PPToken *t, u32 n, u32 loc) {
   // Clang passes pragmas through unexpanded, but for #pragma omp
   const u8 *ns = n >= 2 && t[1].kind == TOK_IDENT
                      ? ident_name(pp->idents, t[1].payload)
-                     : (const u8 *)"\0\0\0\0";
+                     : PP_EMPTY_STR;
   bool expand = StrLen(ns) == 3 && memcmp(ns, "omp", 3) == 0;
   for (u32 i = 0; i < n; i++) {
     PPToken *x = pp_push(&pp->result, sizeof(PPToken));
@@ -2860,7 +2865,7 @@ static bool pp_pragma(PP *pp, PPSrc *s, const PPToken *t, u32 n, u32 loc) {
   }
   const u8 *word = n >= 2 && t[1].kind == TOK_IDENT
                        ? ident_name(pp->idents, t[1].payload)
-                       : (const u8 *)"\0\0\0\0";
+                       : PP_EMPTY_STR;
   u32 word_len = StrLen(word);
 #define PP_WORD(lit)                                                           \
   (word_len == sizeof(lit) - 1 && memcmp(word, lit, word_len) == 0)
@@ -2870,7 +2875,7 @@ static bool pp_pragma(PP *pp, PPSrc *s, const PPToken *t, u32 n, u32 loc) {
     // Clang prints only those it takes
     const u8 *kind = n >= 3 && t[2].kind == TOK_IDENT
                          ? ident_name(pp->idents, t[2].payload)
-                         : (const u8 *)"\0\0\0\0";
+                         : PP_EMPTY_STR;
     u32 kl = StrLen(kind);
 #define PP_KIND(lit) (kl == sizeof(lit) - 1 && memcmp(kind, lit, kl) == 0)
     if (PP_KIND("push")) {
