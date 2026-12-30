@@ -149,6 +149,7 @@ typedef struct {
   u32 loc;     // the macro's name where it was invoked
   u32 end_loc; // the ) that ended the invocation, which __LINE__ reports
   u32 parent;  // the expansion the name came from, or 0
+  u32 top_loc; // the outermost invocation's name, whose line -E prints on
 } PPExpansion;
 
 // A file as the translation unit knows it
@@ -1196,6 +1197,27 @@ static bool pp_has_spell(u8 kind) {
 }
 
 // The bytes of a token's spelling, *len of them
+// The punctuators' spelling lengths, and for each byte the bytes that would
+// join it into a longer punctuator or a comment if printed right after it.
+// pp_global_init fills both, before any thread uses them.
+static u8 pp_punct_len[TOK_KIND_COUNT];
+static u64 pp_joins[128][2];
+
+static const char *const PP_JOINING_PAIRS[] = {
+    "++", "--", "->", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
+    "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "..", "//",
+    "/*", "<:", ":>", "<%", "%>", "%:", "::"};
+
+static void pp_tables_init(void) {
+  for (u32 k = TOK_LBRACKET; k < TOK_KIND_COUNT; k++) {
+    pp_punct_len[k] = (u8)strlen(TOK_SPELLINGS[k]);
+  }
+  for (u32 i = 0; i < LEX_COUNT(PP_JOINING_PAIRS); i++) {
+    u8 x = (u8)PP_JOINING_PAIRS[i][0], y = (u8)PP_JOINING_PAIRS[i][1];
+    pp_joins[x][y >> 6] |= (u64)1 << (y & 63);
+  }
+}
+
 // An empty internal string: a zero length, then the terminator. A plain
 // "" has no length before it for StrLen to read.
 static const u8 pp_empty_str[5] = {0};
@@ -1208,10 +1230,13 @@ static const u8 *pp_spelling(const PP *pp, const PPToken *t, u32 *len) {
     return name;
   }
   if (t->kind >= TOK_LBRACKET && t->kind < TOK_KIND_COUNT) {
-    const char *sp = t->payload == 1 ? lex_digraph_spelling(t->kind)
-                                     : TOK_SPELLINGS[t->kind];
-    *len = (u32)strlen(sp);
-    return (const u8 *)sp;
+    if (t->payload == 1) {
+      const char *sp = lex_digraph_spelling(t->kind);
+      *len = (u32)strlen(sp);
+      return (const u8 *)sp;
+    }
+    *len = pp_punct_len[t->kind];
+    return (const u8 *)TOK_SPELLINGS[t->kind];
   }
   if (pp_has_spell(t->kind)) {
     const u8 *sp = pp_spell_at(pp, t->payload);
@@ -1617,6 +1642,7 @@ static struct {
 } pp_pool;
 
 static void pp_global_init(void) {
+  pp_tables_init();
   platform_mutex_init(&pp_pool.mutex);
   platform_mutex_init(&pp_dir_cache.mutex);
   pp_dir_cache.arena = ArenaNew(PP_ARENA_RESERVE);
@@ -3651,6 +3677,9 @@ static bool pp_expand_macro(PP *pp, u32 mi, PPToken *name) {
     e->macro = mi;
     e->loc = name->loc;
     e->parent = name->expansion;
+    e->top_loc = name->expansion != 0
+                     ? PP_AT(pp->expansions, PPExpansion, name->expansion).top_loc
+                     : name->loc;
     e->end_loc = name->expansion != 0
                      ? PP_AT(pp->expansions, PPExpansion, name->expansion).end_loc
                      : end_loc;
@@ -4541,8 +4570,9 @@ typedef struct {
   bool line_start;
   bool resync; // print a marker before the next token
   u8 resync_flag;
-  PPToken prev;
   bool have_prev;
+  u8 prev_kind; // the last token's kind
+  u8 prev_last; // and its spelling's last byte, or 0 for an empty one
   // The instance and line the last token was in, so that the next, almost
   // always in the same line or one just after, needs no search
   u32 at_inst;
@@ -4550,6 +4580,7 @@ typedef struct {
   const LexedFile *at_file;
   u32 at_index; // the line's index in its file's line_starts
   u32 line_lo, line_hi; // the line's locations
+  i64 line_delta;        // what the #line in force there adds
 } PPPrinter;
 
 // The instance and presumed line of location at, for the printer
@@ -4603,10 +4634,13 @@ static void pp_print_where(PPPrinter *p, u32 at, u32 *inst, u32 *line) {
     p->line_lo = p->inst_lo + f->line_starts[i];
     p->line_hi = i + 1 < f->line_count ? p->inst_lo + f->line_starts[i + 1]
                                        : p->inst_hi;
+    // A #line takes effect from the line after it, so one line has one
+    // numbering, though the preprocessor may have read further #lines since
+    const PPLineMark *mk = pp_mark_at(pp, pp_inst(pp, p->at_inst), at);
+    p->line_delta = mk != NULL ? mk->line_delta : 0;
   }
   *inst = p->at_inst;
-  const PPLineMark *mk = pp_mark_at(pp, pp_inst(pp, p->at_inst), at);
-  *line = (u32)((i64)p->at_index + 1 + (mk != NULL ? mk->line_delta : 0));
+  *line = (u32)((i64)p->at_index + 1 + p->line_delta);
 }
 
 // A line marker for instance inst, as #line presents it at loc
@@ -4634,42 +4668,47 @@ static void pp_print_marker(PPPrinter *p, u32 inst, u32 loc, u32 line,
   p->have_prev = false;
 }
 
-// Whether two tokens printed with nothing between them would lex
+// Whether a token of kind ak whose spelling ends in x, and one of kind bk
+// whose spelling starts with y, printed with nothing between them would lex
 // differently
-static bool pp_avoid_concat(PP *pp, const PPToken *a, const PPToken *b) {
-  u32 al, bl;
-  const u8 *as = pp_spelling(pp, a, &al);
-  const u8 *bs = pp_spelling(pp, b, &bl);
-  if (al == 0 || bl == 0) {
+static bool pp_avoid_concat(u8 ak, u8 x, u8 bk, u8 y) {
+  if (x == 0) {
     return false;
   }
-  u8 x = as[al - 1], y = bs[0];
-  bool aw = a->kind == TOK_IDENT || a->kind == TOK_NUMBER;
-  bool bw = b->kind == TOK_IDENT || b->kind == TOK_NUMBER;
+  bool aw = ak == TOK_IDENT || ak == TOK_NUMBER;
+  bool bw = bk == TOK_IDENT || bk == TOK_NUMBER;
   if (aw && (bw || y == '\'' || y == '"')) {
     return true;
   }
-  if (a->kind == TOK_NUMBER && (y == '.' || y == '+' || y == '-')) {
+  if (ak == TOK_NUMBER && (y == '.' || y == '+' || y == '-')) {
     return true;
   }
-  if (x == '.' && b->kind == TOK_NUMBER) {
+  if (x == '.' && bk == TOK_NUMBER) {
     return true;
   }
-  if (a->kind < TOK_LBRACKET && a->kind != TOK_OTHER) {
+  if (ak < TOK_LBRACKET && ak != TOK_OTHER) {
     return false;
   }
-  // Punctuation: could the last byte and the next start a longer one, or a
-  // comment?
-  static const char *const pairs[] = {
-      "++", "--", "->", "<<", ">>", "<=", ">=", "==", "!=", "&&", "||",
-      "*=", "/=", "%=", "+=", "-=", "&=", "^=", "|=", "##", "..", "//",
-      "/*", "<:", ":>", "<%", "%>", "%:", "::", ".."};
-  for (u32 i = 0; i < LEX_COUNT(pairs); i++) {
-    if (pairs[i][0] == x && pairs[i][1] == y) {
-      return true;
-    }
+  return x < 128 && y < 128 && ((pp_joins[x][y >> 6] >> (y & 63)) & 1) != 0;
+}
+
+// Copies n bytes with fixed-size moves the compiler inlines, since a call
+// to memcpy for each token's few bytes was a tenth of -E's time
+static inline void pp_copy_short(u8 *d, const u8 *s, u32 n) {
+  if (n > 16) {
+    memcpy(d, s, n);
+  } else if (n >= 8) {
+    memcpy(d, s, 8);
+    memcpy(d + n - 8, s + n - 8, 8);
+  } else if (n >= 4) {
+    memcpy(d, s, 4);
+    memcpy(d + n - 4, s + n - 4, 4);
+  } else if (n >= 2) {
+    memcpy(d, s, 2);
+    memcpy(d + n - 2, s + n - 2, 2);
+  } else if (n == 1) {
+    d[0] = s[0];
   }
-  return false;
 }
 
 static void pp_print(PPPrinter *p, const PPToken *t) {
@@ -4704,12 +4743,9 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
     break;
   }
   // A macro's tokens go on the line of the outermost macro name
-  u32 at = t->loc;
-  for (u32 e = t->expansion; e != 0;) {
-    const PPExpansion *x = &PP_AT(pp->expansions, PPExpansion, e);
-    at = x->loc;
-    e = x->parent;
-  }
+  u32 at = t->expansion != 0
+               ? PP_AT(pp->expansions, PPExpansion, t->expansion).top_loc
+               : t->loc;
   if (at != LEX_NONE) {
     u32 inst, line;
     pp_print_where(p, at, &inst, &line);
@@ -4735,15 +4771,20 @@ static void pp_print(PPPrinter *p, const PPToken *t) {
     p->line_start = true;
     p->have_prev = false;
   }
-  if (!p->line_start && p->have_prev &&
-      ((t->flags & (PP_SPACE | PP_BOL)) || pp_avoid_concat(pp, &p->prev, t))) {
-    BufAppend(p->out, " ", 1);
-  }
   u32 len;
   const u8 *sp = pp_spelling(pp, t, &len);
-  BufAppend(p->out, sp, len);
+  u32 space = !p->line_start && p->have_prev &&
+              ((t->flags & (PP_SPACE | PP_BOL)) ||
+               (len > 0 &&
+                pp_avoid_concat(p->prev_kind, p->prev_last, t->kind, sp[0])));
+  u8 *dst = BufExtend(p->out, space + len);
+  if (space) {
+    dst[0] = ' ';
+  }
+  pp_copy_short(dst + space, sp, len);
   p->line_start = false;
-  p->prev = *t;
+  p->prev_kind = t->kind;
+  p->prev_last = len > 0 ? sp[len - 1] : 0;
   p->have_prev = true;
 }
 
