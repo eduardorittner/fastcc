@@ -299,6 +299,7 @@ typedef struct {
   bool implicit_pending; // the next declarator's type has no specifier
   bool invalid_pending;  // the next declarator's specifiers had an error
   bool init_const;       // the last scalar initializer was a constant
+  i64 init_value;        // and its value
   bool maybe_cast;       // the next primary starts a parenthesized expression
   u32 typos;             // typo corrections tried, which Clang caps at 50
   u32 typo_failed;       // where the last one failed: it is not tried again
@@ -5097,6 +5098,7 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
           if (p->init_const && (TY_QUALS(t) & TQ_CONST) && !(TY_QUALS(t) & TQ_VOLATILE) &&
               type_is_integer(&p->tt, t)) {
             ps_decl(p, di)->flags |= DF_CONST_INIT;
+            ps_decl(p, di)->value = p->init_value;
           }
         }
       }
@@ -5882,6 +5884,7 @@ static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc) {
   // Clang reports the conversion at the declarator's name
   ps_init_scalar_at(p, &op, t, is_static, loc);
   p->init_const = op.kind == OK_CONST;
+  p->init_value = op.v.i;
   return true;
 }
 
@@ -6015,6 +6018,11 @@ static void ps_rvalue_check(Parser *p, Operand *op) {
   if (op->kind == OK_LVAL) {
     op->kind = OK_RVAL;
     bool folds = op->decl != 0 && (ps_decl(p, op->decl)->flags & DF_CONST_INIT);
+    if (folds && k != TY_ATOMIC) {
+      // Its value, though not an integer constant expression
+      ps_op_int(op, TY_UNQUAL(t), ps_decl(p, op->decl)->value, false, op->loc);
+      return;
+    }
     op->flags = (u16)((op->flags & OF_ANY) | (folds ? 0 : OF_RUNTIME));
     op->sym = 0;
   }
@@ -6988,6 +6996,9 @@ static u32 ps_gen_builtin(Parser *p, const Operand *fn, u32 builtin, const Opera
   if (ps_str_is(nm, "__builtin_expect") || ps_str_is(nm, "__builtin_expect_with_probability") ||
       ps_str_is(nm, "__builtin_assume_aligned") || ps_str_is(nm, "__builtin_extract_return_addr")) {
     return n > 0 ? ps_val(p, ARG(0)) : 0;
+  }
+  if (ps_str_is(nm, "__builtin_constant_p")) {
+    return 0; // the call folds to a constant once made
   }
   if (ps_str_is(nm, "__builtin_unreachable") || ps_str_is(nm, "__builtin_trap") ||
       ps_str_is(nm, "__builtin_debugtrap")) {

@@ -2089,6 +2089,28 @@ static bool pp_find_header(PP *pp, const char *name, u32 len, bool angled,
       break;
     }
   }
+  if (!found && includer != UINT32_MAX && from < 0) {
+    // In a framework, <A/B.h> may be one of its subframeworks':
+    // X.framework/Frameworks/A.framework/Headers/B.h, for the outermost
+    // framework X the includer is in
+    PPInst *in = pp_inst(pp, includer);
+    const char *ipath = pp_file(pp, in->file)->path;
+    static const char fw[] = ".framework/";
+    u64 n = strlen(ipath);
+    for (u64 i = 0; i + sizeof(fw) - 1 <= n; i++) {
+      if (memcmp(ipath + i, fw, sizeof(fw) - 1) == 0) {
+        char *top = pp_join(pp->scratch, ipath, i + sizeof(fw) - 2, "Frameworks", 10);
+        PPDir sub = {.kind = PP_DIR_ANGLED, .framework = true, .path = top};
+        *file = pp_try_dir(pp, &sub, name, len);
+        if (*file != UINT32_MAX) {
+          *dir = -1;
+          *system = in->system;
+          found = true;
+        }
+        break;
+      }
+    }
+  }
   ArenaTempEnd(temp);
   return found;
 }
