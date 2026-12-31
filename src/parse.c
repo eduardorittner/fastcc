@@ -52,6 +52,7 @@ _Static_assert(PS_TOK_KW < 256, "token kinds fit in a byte");
 #define PS_ERROR_LIMIT 20
 #define PS_NAMES_RESERVE ((u64)IDENT_MAX * 4)
 #define PS_BUF_RESERVE ((u64)1 << 32)
+#define PS_GEN_RESERVE ((u64)1 << 30)
 
 // --------------------------------------
 // Declarations
@@ -107,8 +108,16 @@ typedef struct {
   u32 shadow; // the declaration the name meant before it
   i64 value;  // an enumerator's value
   u32 builtin; // a builtin function's index in PS_BUILTINS, plus 1
-  u32 spare;
+  u32 spare;   // code generation: an automatic object's slot or a static
+               // local's symbol, plus 1
 } Decl;
+
+// Decl.spare8: what code generation needs from a function's declarations
+enum {
+  PS_DECL_EXTDEF = 1 << 0, // one without inline, or with extern: an external
+                           // definition
+  PS_DECL_WEAK = 1 << 1,
+};
 
 typedef struct {
   TypeId type;
@@ -129,6 +138,8 @@ typedef struct {
   u32 loc;      // where it was defined, or first used
   bool defined;
   bool used;
+  u32 block;    // the IR block it starts, plus 1
+  u32 sym;      // the symbol its address is taken through, plus 1
 } Label;
 
 // --------------------------------------
@@ -144,6 +155,7 @@ enum {
   AT_WEAK = 1 << 6,
   AT_MAY_ALIAS = 1 << 7,
   AT_ANY = 1 << 8, // any attribute at all
+  AT_GNU_INLINE = 1 << 9,
 };
 
 typedef struct {
@@ -197,7 +209,7 @@ typedef struct {
   u8 bit_width;
   u16 flags;
   u32 sym; // an address's symbol: a declaration index, or 0 for an absolute
-           // address, or PS_SYM_STRING
+           // address, or PS_SYM_ANON and an object symbol
   union {
     i64 i;
     u64 u;
@@ -205,9 +217,10 @@ typedef struct {
   } v;
   u32 loc; // where the expression starts
   u32 decl; // the declaration an identifier named, or 0
+  u32 val;  // its IR, as ps_val describes
+  u8 bit_off;  // a bit-field's bit in its storage unit
+  u8 bit_unit; // a bit-field's storage unit, in bytes
 } Operand;
-
-#define PS_SYM_STRING UINT32_MAX // a string literal's storage
 
 // --------------------------------------
 // The parser
@@ -222,7 +235,24 @@ typedef struct {
   u32 start;  // first case value in cases
   bool has_default;
   TypeId type; // the controlling expression's promoted type
+  u32 dflt;    // the default label's block
 } SwitchCtx;
+
+// The object an initializer is filling, for code generation
+typedef struct {
+  bool on;         // writing or storing what the initializer gives
+  bool is_static;  // into p->data; otherwise stores into slot
+  bool saved_emit;
+  u32 slot;
+  u64 data_start;  // where the object starts in p->data
+  u64 reloc_start; // its first relocation in p->data_relocs
+  u64 base;        // the offset of the braced list being parsed
+  u64 cur;         // the offset of the next scalar, from base
+  const Field *field; // the bit-field the next scalar goes to, or NULL
+  u32 bit_back;    // how far before the field its storage unit starts
+  u8 bit_off, bit_unit;
+  u32 zero;        // the ZERO that clears the automatic object
+} PsInit;
 
 typedef struct {
   PP *pp;
@@ -293,6 +323,31 @@ typedef struct {
   bool batch_eof;
   u32 stmt_expr_depth;
   Operand stmt_expr_last; // the last expression statement's value, in ({ })
+
+  // Code generation, when there is an output object
+  Obj *obj;
+  Obj own_obj;
+  IrFunc ir;
+  A64 a64;
+  bool emit;      // making instructions
+  bool gen_fn;    // the function being parsed is being compiled
+  bool fn_is_main;
+  u32 *syms;      // identifier id to the object symbol of the name
+  Buf sym_names;  // u32: identifiers with an entry in syms
+  Buf call_args;  // Operand pairs of the calls being parsed: before and
+                  // after lvalue conversion
+  Buf call_words; // u32: a call's lowered arguments
+  Buf data;       // static data being written
+  Buf data_relocs; // PsReloc
+  Buf tentatives; // u32: declarations of tentative definitions
+  Buf label_syms; // u32 pairs: a label's symbol and block
+  Buf case_blocks; // u32 per case range: its block
+  Buf asm_label;  // the asm label of the declarator being declared
+  PsInit init;
+  u32 brk, cont;  // where break and continue go
+  u32 ret_slot;   // the slot holding the address of a big result
+  u32 va_named;   // stack bytes of named parameters, for va_start
+  Buf *print_ir;  // --fastcc-ir: where IR text goes
 } Parser;
 
 // --------------------------------------
@@ -779,6 +834,8 @@ static void ps_rvalue(Parser *p, Operand *op);
 static bool ps_convert(Parser *p, Operand *op, TypeId to, u32 ctx);
 static bool ps_fold_int(Parser *p, const Operand *op, i64 *out);
 static void ps_compound_stmt(Parser *p, bool new_scope);
+static const u32 *ps_param_pairs(const Parser *p);
+static SwitchCtx *ps_switch_top(Parser *p);
 static bool ps_starts_type_name(Parser *p);
 static TypeId ps_type_name(Parser *p);
 static void ps_attributes(Parser *p, Attrs *a);
@@ -794,6 +851,1346 @@ enum {
   CV_RETURN,
   CV_CAST,
 };
+
+// --------------------------------------
+// Code generation
+//
+// With an output object (p->obj), the parser builds each function's IR as
+// it checks the function's body, and writes static data as it checks
+// initializers. p->emit says whether instructions are being made: it is off
+// at file scope and where C evaluates nothing, as in sizeof, so the IR
+// helpers return 0 there.
+//
+// An Operand carries its IR beside what the checks know about it:
+//
+//   OK_RVAL   val is the value; for a struct, union or array, the address of
+//             memory that holds it
+//   OK_LVAL   with OF_ADDR_KNOWN the address is sym plus v.i, made when
+//             needed; otherwise val is the address
+//   OK_CONST, OK_ADDR   made into values when needed, by ps_val
+//
+// A bit-field lvalue's address is that of the storage unit it is read and
+// written through: bit_unit bytes, the field at bit bit_off of it.
+//
+// An operand's sym with PS_SYM_ANON set is an object symbol, not a
+// declaration: a string literal, a compound literal or a label.
+
+#define PS_SYM_ANON 0x80000000u
+
+static void ps_rvalue_check(Parser *p, Operand *op);
+static bool ps_convert_check(Parser *p, Operand *op, TypeId to, u32 ctx);
+static void ps_apply_binary_check(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc);
+
+static u32 ps_e(Parser *p, u8 op, u8 ty, u8 flags, u32 a, u32 b) {
+  return p->emit ? ir_emit(&p->ir, op, ty, flags, a, b) : 0;
+}
+
+static u32 ps_k(Parser *p, u8 ty, u64 bits) {
+  return p->emit ? ir_const(&p->ir, ty, bits) : 0;
+}
+
+static u32 ps_k_f64(Parser *p, double d) {
+  u64 b;
+  memcpy(&b, &d, 8);
+  return ps_k(p, IR_F64, b);
+}
+
+// Reports what the code generator cannot do yet
+static void ps_unsupported(Parser *p, u32 loc, const char *what) {
+  ps_error(p, loc, "fastcc cannot compile %s yet", what);
+}
+
+// t without qualifiers or _Atomic
+static TypeId ps_strip(Parser *p, TypeId t) {
+  t = TY_UNQUAL(t);
+  if (type_kind(&p->tt, t) == TY_ATOMIC) {
+    t = TY_UNQUAL(type_base(&p->tt, t));
+  }
+  return t;
+}
+
+// The IR type of a value of C type t; IR_VOID for void and for the types
+// whose values live in memory
+static u8 ps_irty(Parser *p, TypeId t) {
+  t = ps_strip(p, t);
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ENUM) {
+    k = type_int_kind(&p->tt, t);
+  }
+  switch (k) {
+  case TY_POINTER:
+  case TY_NULLPTR:
+  case TY_LONG:
+  case TY_ULONG:
+  case TY_LLONG:
+  case TY_ULLONG:
+  case TY_INT128:
+  case TY_UINT128:
+    return IR_I64;
+  case TY_BOOL:
+  case TY_CHAR:
+  case TY_SCHAR:
+  case TY_UCHAR:
+  case TY_SHORT:
+  case TY_USHORT:
+  case TY_INT:
+  case TY_UINT:
+    return IR_I32;
+  case TY_FLOAT:
+  case TY_FLOAT16:
+  case TY_BF16:
+    return IR_F32;
+  case TY_DOUBLE:
+  case TY_LDOUBLE:
+    return IR_F64;
+  default:
+    return IR_VOID;
+  }
+}
+
+// Whether a value of type t is held in memory and handled by its address
+static bool ps_is_mem(Parser *p, TypeId t) {
+  u8 k = type_kind(&p->tt, ps_strip(p, t));
+  return k == TY_STRUCT || k == TY_UNION || k == TY_ARRAY || k == TY_COMPLEX ||
+         k == TY_VECTOR;
+}
+
+static bool ps_is_float_ir(u8 ty) {
+  return ty == IR_F32 || ty == IR_F64;
+}
+
+// An integer or pointer type's width in bits, and whether it is signed
+static u32 ps_bits(Parser *p, TypeId t) {
+  t = ps_strip(p, t);
+  if (type_is_integer(&p->tt, t)) {
+    return type_int_bits(&p->tt, t);
+  }
+  return 64;
+}
+
+static bool ps_signed(Parser *p, TypeId t) {
+  t = ps_strip(p, t);
+  return type_is_integer(&p->tt, t) && type_is_signed(&p->tt, t);
+}
+
+static u8 ps_lg(u64 size) {
+  return size >= 8 ? 3 : size >= 4 ? 2 : size >= 2 ? 1 : 0;
+}
+
+// The flags of a load or store of type t
+static u8 ps_mw(Parser *p, TypeId t) {
+  TypeId st = ps_strip(p, t);
+  u8 fl = ps_lg(type_size(&p->tt, st));
+  if (ps_signed(p, st) && type_int_kind(&p->tt, st) != TY_BOOL) {
+    fl |= MW_SIGNED;
+  }
+  if (TY_QUALS(t) & TQ_VOLATILE) {
+    fl |= MW_VOLATILE;
+  }
+  if (type_kind(&p->tt, TY_UNQUAL(t)) == TY_ATOMIC) {
+    fl |= MW_ATOMIC;
+  }
+  return fl;
+}
+
+static u32 ps_slot_addr(Parser *p, u32 slot) {
+  return ps_e(p, IR_SLOT, IR_I64, 0, slot, 0);
+}
+
+// A stack slot for an object of type t, and its address
+static u32 ps_temp(Parser *p, TypeId t) {
+  if (!p->emit) {
+    return 0;
+  }
+  u32 s = ir_slot(&p->ir, type_size(&p->tt, t), type_align(&p->tt, t));
+  return ps_slot_addr(p, s);
+}
+
+static void ps_copy(Parser *p, u32 dst, u32 src, u64 size) {
+  if (!p->emit || size == 0) {
+    return;
+  }
+  ir_use(&p->ir, src);
+  u32 w[2] = {src, (u32)size};
+  ir_emit(&p->ir, IR_COPY, IR_VOID, 0, dst, ir_extra_add(&p->ir, w, 2));
+}
+
+static u32 ps_add_off(Parser *p, u32 addr, i64 off) {
+  if (off == 0) {
+    return addr;
+  }
+  return ps_e(p, IR_ADD, IR_I64, 0, addr, ps_k(p, IR_I64, (u64)off));
+}
+
+// --------------------------------------
+// Symbols
+
+static u32 ps_name_sym(Parser *p, u32 name, u8 flags) {
+  u32 s = p->syms[name];
+  if (s == 0) {
+    const u8 *nm = ident_name(p->idents, name);
+    s = obj_sym_new2(p->obj, "_", 1, nm, StrLen(nm), flags);
+    p->syms[name] = s;
+    BufAppend(&p->sym_names, &name, sizeof(name));
+  }
+  return s;
+}
+
+// The object symbol of a declaration with static storage
+static u32 ps_decl_sym(Parser *p, u32 d) {
+  Decl *x = ps_decl(p, d);
+  if (x->linkage == LINK_NONE) {
+    // A static local: a symbol of its own, named after it
+    if (x->spare == 0) {
+      const u8 *nm = ident_name(p->idents, x->name);
+      x->spare = obj_sym_new2(p->obj, "_", 1, nm, StrLen(nm), 0) + 1;
+    }
+    return x->spare - 1;
+  }
+  if (x->flags & DF_THREAD) {
+    ps_unsupported(p, x->loc, "thread-local variables");
+  }
+  u32 s = ps_name_sym(p, x->name, x->linkage == LINK_EXTERNAL ? SYM_EXTERN : 0);
+  if (x->linkage == LINK_EXTERNAL) {
+    obj_sym(p->obj, s)->flags |= SYM_EXTERN;
+  }
+  if (x->spare8 & PS_DECL_WEAK) {
+    obj_sym(p->obj, s)->flags |= SYM_WEAK;
+  }
+  return s;
+}
+
+static u32 ps_sym(Parser *p, u32 sym) {
+  if (sym & PS_SYM_ANON) {
+    return sym & ~PS_SYM_ANON;
+  }
+  return ps_decl_sym(p, sym);
+}
+
+// A new local symbol holding n bytes of read-only data
+static u32 ps_const_data(Parser *p, const void *data, u64 n, u32 align, const char *prefix) {
+  u32 s = obj_sym_anon(p->obj, prefix);
+  obj_define(p->obj, s, SEC_CONST, align);
+  BufAppend(&p->obj->bytes[SEC_CONST], data, n);
+  return s;
+}
+
+// The bytes of a string literal operand, from its symbol's data
+static const u8 *ps_string_bytes(Parser *p, const Operand *op) {
+  u32 s = op->sym & ~PS_SYM_ANON;
+  const ObjSym *x = obj_sym(p->obj, s);
+  return p->obj->bytes[x->sec - 1].data + x->value;
+}
+
+// --------------------------------------
+// Values
+
+static u32 ps_addr(Parser *p, const Operand *op) {
+  if (!p->emit) {
+    return 0;
+  }
+  if (op->flags & OF_ADDR_KNOWN) {
+    if (op->sym == 0) {
+      return ps_k(p, IR_I64, op->v.u);
+    }
+    return ps_e(p, IR_SYM, IR_I64, 0, ps_sym(p, op->sym), (u32)op->v.i);
+  }
+  return op->val;
+}
+
+// The value of an rvalue operand
+static u32 ps_val(Parser *p, const Operand *op) {
+  if (!p->emit) {
+    return 0;
+  }
+  u8 ty = ps_irty(p, op->type);
+  switch (op->kind) {
+  case OK_CONST:
+    if (ty == IR_F64) {
+      return ps_k_f64(p, op->v.f);
+    }
+    if (ty == IR_F32) {
+      float f = (float)op->v.f;
+      u32 b;
+      memcpy(&b, &f, 4);
+      return ps_k(p, IR_F32, b);
+    }
+    if (ty == IR_VOID) {
+      return 0;
+    }
+    return ps_k(p, ty, op->v.u);
+  case OK_ADDR:
+    if (op->sym == 0) {
+      return ps_k(p, ty == IR_I32 ? IR_I32 : IR_I64, op->v.u);
+    }
+    return ps_e(p, IR_SYM, IR_I64, 0, ps_sym(p, op->sym), (u32)op->v.i);
+  case OK_LVAL:
+    return ps_addr(p, op);
+  case OK_RVAL:
+    if (op->val == 0 && (ty != IR_VOID || ps_is_mem(p, op->type))) {
+      ps_error(p, op->loc, "internal error: fastcc has no value for this expression");
+    }
+    return op->val;
+  default:
+    return 0;
+  }
+}
+
+// Converts value v from type from to type to
+static u32 ps_cvt(Parser *p, u32 v, TypeId from, TypeId to) {
+  if (!p->emit) {
+    return 0;
+  }
+  from = ps_strip(p, from);
+  to = ps_strip(p, to);
+  if (from == to) {
+    return v;
+  }
+  u8 fi = ps_irty(p, from), ti = ps_irty(p, to);
+  if (ti == IR_VOID) {
+    return ps_is_mem(p, to) ? v : 0;
+  }
+  if (fi == IR_VOID) {
+    return v;
+  }
+  bool ff = ps_is_float_ir(fi), tf = ps_is_float_ir(ti);
+  if (type_int_kind(&p->tt, to) == TY_BOOL && type_is_integer(&p->tt, to)) {
+    if (ff) {
+      u32 z = fi == IR_F64 ? ps_k_f64(p, 0) : ps_k(p, IR_F32, 0);
+      return ps_e(p, IR_FCMP, fi, IC_NE, v, z);
+    }
+    if (type_is_integer(&p->tt, from) && type_int_kind(&p->tt, from) == TY_BOOL) {
+      return v;
+    }
+    return ps_e(p, IR_CMP, fi, IC_NE, v, ps_k(p, fi, 0));
+  }
+  if (tf) {
+    if (ff) {
+      return fi == ti ? v : ps_e(p, IR_FCVT, ti, 0, v, 0);
+    }
+    u8 fl = (ps_signed(p, from) ? 1 : 0) | (fi == IR_I64 ? 2 : 0);
+    return ps_e(p, IR_ITOF, ti, fl, v, 0);
+  }
+  u32 tb = ps_bits(p, to);
+  bool ts = ps_signed(p, to);
+  if (ff) {
+    u32 r = ps_e(p, IR_FTOI, ti, (ts ? 1 : 0) | (fi == IR_F64 ? 2 : 0), v, 0);
+    if (tb < 32) {
+      r = ps_e(p, IR_EXT, IR_I32, ps_lg(tb / 8) | (ts ? MW_SIGNED : 0), r, 0);
+    }
+    return r;
+  }
+  u32 fb = ps_bits(p, from);
+  bool fs = ps_signed(p, from);
+  if (tb == 64) {
+    if (fi == IR_I64) {
+      return v;
+    }
+    return ps_e(p, IR_EXT, IR_I64, MW_32 | (fs ? MW_SIGNED : 0), v, 0);
+  }
+  if (tb == 32) {
+    return fi == IR_I64 ? ps_e(p, IR_EXT, IR_I32, MW_64, v, 0) : v;
+  }
+  if (fb < tb && (!fs || ts)) {
+    return v; // every value of from fits
+  }
+  if (fb == tb && fs == ts) {
+    return v;
+  }
+  return ps_e(p, IR_EXT, IR_I32, ps_lg(tb / 8) | (ts ? MW_SIGNED : 0), v, 0);
+}
+
+static u32 ps_load(Parser *p, u32 addr, TypeId t) {
+  if (!p->emit) {
+    return 0;
+  }
+  if (ps_is_mem(p, t) || type_kind(&p->tt, ps_strip(p, t)) == TY_FUNC) {
+    return addr;
+  }
+  u8 ty = ps_irty(p, t);
+  if (ty == IR_VOID) {
+    return 0;
+  }
+  return ps_e(p, IR_LOAD, ty, ps_mw(p, t), addr, 0);
+}
+
+// Extracts a w-bit field at bit off of the unit value raw, of IR type ty
+static u32 ps_bits_extract(Parser *p, u32 raw, u8 rty, u32 off, u32 w, bool sg, u8 ty) {
+  u8 wt = (rty == IR_I64 || ty == IR_I64) ? IR_I64 : IR_I32;
+  u32 W = wt == IR_I64 ? 64 : 32;
+  if (rty != wt) {
+    raw = ps_e(p, IR_EXT, IR_I64, MW_32, raw, 0);
+  }
+  u32 l = W - off - w;
+  if (l != 0) {
+    raw = ps_e(p, IR_SHL, wt, 0, raw, ps_k(p, wt, l));
+  }
+  if (W - w != 0) {
+    raw = ps_e(p, sg ? IR_ASHR : IR_LSHR, wt, 0, raw, ps_k(p, wt, W - w));
+  }
+  if (wt != ty) {
+    raw = ps_e(p, IR_EXT, IR_I32, MW_64, raw, 0);
+  }
+  return raw;
+}
+
+static u32 ps_load_bits(Parser *p, u32 addr, const Operand *op) {
+  if (!p->emit) {
+    return 0;
+  }
+  TypeId t = ps_strip(p, op->type);
+  u8 uty = op->bit_unit == 8 ? IR_I64 : IR_I32;
+  u32 raw = ps_e(p, IR_LOAD, uty, ps_lg(op->bit_unit), addr, 0);
+  bool sg = ps_signed(p, t) && type_int_kind(&p->tt, t) != TY_BOOL;
+  return ps_bits_extract(p, raw, uty, op->bit_off, op->bit_width, sg, ps_irty(p, t));
+}
+
+// Stores v into a bit-field; returns the field's new value
+static u32 ps_store_bits(Parser *p, u32 addr, const Operand *op, u32 v) {
+  if (!p->emit) {
+    return 0;
+  }
+  TypeId t = ps_strip(p, op->type);
+  u8 ty = ps_irty(p, t);
+  u8 uty = op->bit_unit == 8 ? IR_I64 : IR_I32;
+  u8 wt = (uty == IR_I64 || ty == IR_I64) ? IR_I64 : IR_I32;
+  u32 w = op->bit_width, off = op->bit_off;
+  u64 ones = w >= 64 ? UINT64_MAX : ((u64)1 << w) - 1;
+  u32 raw = ps_e(p, IR_LOAD, uty, ps_lg(op->bit_unit), addr, 0);
+  if (uty != wt) {
+    raw = ps_e(p, IR_EXT, IR_I64, MW_32, raw, 0);
+  }
+  u32 vv = ty != wt ? ps_e(p, IR_EXT, IR_I64, MW_32, v, 0) : v;
+  vv = ps_e(p, IR_AND, wt, 0, vv, ps_k(p, wt, ones));
+  if (off != 0) {
+    vv = ps_e(p, IR_SHL, wt, 0, vv, ps_k(p, wt, off));
+  }
+  raw = ps_e(p, IR_AND, wt, 0, raw, ps_k(p, wt, ~(ones << off)));
+  raw = ps_e(p, IR_OR, wt, 0, raw, vv);
+  ps_e(p, IR_STORE, IR_VOID, ps_lg(op->bit_unit), addr, raw);
+  bool sg = ps_signed(p, t) && type_int_kind(&p->tt, t) != TY_BOOL;
+  return ps_bits_extract(p, v, ty, 0, w, sg, ty);
+}
+
+// Stores v, a value of the lvalue's type, into the lvalue; returns the
+// value the assignment gives
+static u32 ps_store(Parser *p, const Operand *lv, u32 v) {
+  if (!p->emit) {
+    return 0;
+  }
+  u32 addr = ps_addr(p, lv);
+  if (lv->flags & OF_BITFIELD) {
+    return ps_store_bits(p, addr, lv, v);
+  }
+  if (ps_is_mem(p, lv->type)) {
+    ps_copy(p, addr, v, type_size(&p->tt, ps_strip(p, lv->type)));
+    return addr;
+  }
+  if (ps_irty(p, lv->type) != IR_VOID) {
+    ps_e(p, IR_STORE, IR_VOID, ps_mw(p, lv->type), addr, v);
+  }
+  return v;
+}
+
+// The value of op compared with zero, as an I32 0 or 1
+static u32 ps_truth_val(Parser *p, const Operand *op) {
+  if (!p->emit) {
+    return 0;
+  }
+  u8 ty = ps_irty(p, op->type);
+  u32 v = ps_val(p, op);
+  if (ty == IR_F64) {
+    return ps_e(p, IR_FCMP, ty, IC_NE, v, ps_k_f64(p, 0));
+  }
+  if (ty == IR_F32) {
+    return ps_e(p, IR_FCMP, ty, IC_NE, v, ps_k(p, IR_F32, 0));
+  }
+  if (ty == IR_VOID) {
+    return ps_k(p, IR_I32, 1);
+  }
+  return ps_e(p, IR_CMP, ty, IC_NE, v, ps_k(p, ty, 0));
+}
+
+static bool ps_truth(Parser *p, const Operand *op, bool *known);
+
+// Branches on a condition
+static void ps_branch(Parser *p, const Operand *c, u32 t, u32 f) {
+  if (!p->emit) {
+    return;
+  }
+  bool known = false;
+  bool v = c->kind != OK_ERROR && ps_truth(p, c, &known);
+  if (known) {
+    ir_br(&p->ir, v ? t : f);
+    return;
+  }
+  ir_cbr(&p->ir, ps_truth_val(p, c), t, f);
+}
+
+static u32 ps_block(Parser *p) {
+  return p->emit ? ir_block_new(&p->ir) : 0;
+}
+
+static void ps_place(Parser *p, u32 b) {
+  if (p->emit) {
+    ir_place(&p->ir, b);
+  }
+}
+
+static void ps_jump(Parser *p, u32 b) {
+  if (p->emit) {
+    ir_br(&p->ir, b);
+  }
+}
+
+// --------------------------------------
+// Operators
+
+static u32 ps_elem_size(Parser *p, TypeId ptr) {
+  TypeId e = type_base(&p->tt, ps_strip(p, ptr));
+  if (type_is_void(e) || type_kind(&p->tt, e) == TY_FUNC || !type_is_complete(&p->tt, e)) {
+    return 1;
+  }
+  return (u32)type_size(&p->tt, e);
+}
+
+static u8 ps_cond_code(u8 k, bool sg) {
+  switch (k) {
+  case TOK_EQ:
+    return IC_EQ;
+  case TOK_NE:
+    return IC_NE;
+  case TOK_LT:
+    return sg ? IC_SLT : IC_ULT;
+  case TOK_GT:
+    return sg ? IC_SGT : IC_UGT;
+  case TOK_LE:
+    return sg ? IC_SLE : IC_ULE;
+  default:
+    return sg ? IC_SGE : IC_UGE;
+  }
+}
+
+// A binary operator's value: a and b as the checks saw them, rt the
+// result's type
+static u32 ps_gen_binary(Parser *p, u8 k, const Operand *a, const Operand *b, TypeId rt, u32 loc) {
+  TypeId ta = ps_strip(p, a->type), tb = ps_strip(p, b->type);
+  u8 ka = type_kind(&p->tt, ta), kb = type_kind(&p->tt, tb);
+  bool pa = ka == TY_POINTER || ka == TY_NULLPTR, pb = kb == TY_POINTER || kb == TY_NULLPTR;
+  if (ka == TY_COMPLEX || kb == TY_COMPLEX || ka == TY_VECTOR || kb == TY_VECTOR) {
+    ps_unsupported(p, loc, "complex and vector arithmetic");
+    return 0;
+  }
+  switch (k) {
+  case TOK_EQ:
+  case TOK_NE:
+  case TOK_LT:
+  case TOK_GT:
+  case TOK_LE:
+  case TOK_GE: {
+    if (!pa && !pb) {
+      TypeId ct = type_common(&p->tt, ta, tb);
+      u32 x = ps_cvt(p, ps_val(p, a), ta, ct), y = ps_cvt(p, ps_val(p, b), tb, ct);
+      u8 ty = ps_irty(p, ct);
+      if (ps_is_float_ir(ty)) {
+        return ps_e(p, IR_FCMP, ty, ps_cond_code(k, true), x, y);
+      }
+      return ps_e(p, IR_CMP, ty, ps_cond_code(k, ps_signed(p, ct)), x, y);
+    }
+    u32 x = pa ? ps_val(p, a) : ps_cvt(p, ps_val(p, a), ta, T_LONG);
+    u32 y = pb ? ps_val(p, b) : ps_cvt(p, ps_val(p, b), tb, T_LONG);
+    return ps_e(p, IR_CMP, IR_I64, ps_cond_code(k, false), x, y);
+  }
+  case TOK_PLUS:
+  case TOK_MINUS:
+    if (pa && pb) {
+      u32 d = ps_e(p, IR_SUB, IR_I64, 0, ps_val(p, a), ps_val(p, b));
+      u32 sz = ps_elem_size(p, ta);
+      if (sz != 1) {
+        d = ps_e(p, IR_SDIV, IR_I64, 0, d, ps_k(p, IR_I64, sz));
+      }
+      return d;
+    }
+    if (pa || pb) {
+      const Operand *ptr = pa ? a : b, *n = pa ? b : a;
+      u32 idx = ps_cvt(p, ps_val(p, n), n->type, ps_signed(p, n->type) ? T_LONG : T_ULONG);
+      u32 sz = ps_elem_size(p, ptr->type);
+      if (sz != 1) {
+        idx = ps_e(p, IR_MUL, IR_I64, 0, idx, ps_k(p, IR_I64, sz));
+      }
+      return ps_e(p, k == TOK_MINUS ? IR_SUB : IR_ADD, IR_I64, 0, ps_val(p, ptr), idx);
+    }
+    break;
+  default:
+    break;
+  }
+  TypeId ct = ps_strip(p, rt);
+  u8 ty = ps_irty(p, ct);
+  u32 x = ps_cvt(p, ps_val(p, a), ta, ct);
+  u32 y = ps_cvt(p, ps_val(p, b), tb, ct);
+  bool sg = ps_signed(p, ct);
+  if (ps_is_float_ir(ty)) {
+    u8 op = k == TOK_PLUS ? IR_FADD : k == TOK_MINUS ? IR_FSUB : k == TOK_STAR ? IR_FMUL : IR_FDIV;
+    return ps_e(p, op, ty, 0, x, y);
+  }
+  u8 op;
+  switch (k) {
+  case TOK_PLUS:
+    op = IR_ADD;
+    break;
+  case TOK_MINUS:
+    op = IR_SUB;
+    break;
+  case TOK_STAR:
+    op = IR_MUL;
+    break;
+  case TOK_SLASH:
+    op = sg ? IR_SDIV : IR_UDIV;
+    break;
+  case TOK_PERCENT:
+    op = sg ? IR_SREM : IR_UREM;
+    break;
+  case TOK_SHL:
+    op = IR_SHL;
+    break;
+  case TOK_SHR:
+    op = sg ? IR_ASHR : IR_LSHR;
+    break;
+  case TOK_AMP:
+    op = IR_AND;
+    break;
+  case TOK_CARET:
+    op = IR_XOR;
+    break;
+  default:
+    op = IR_OR;
+    break;
+  }
+  return ps_e(p, op, ty, 0, x, y);
+}
+
+static void ps_apply_binary(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc) {
+  Operand a0 = *a, b0 = *b;
+  ps_apply_binary_check(p, k, a, b, oploc);
+  if (p->emit && a->kind == OK_RVAL && k != TOK_ANDAND && k != TOK_OROR) {
+    a->val = ps_gen_binary(p, k, &a0, &b0, a->type, oploc);
+  }
+}
+
+// Lvalue conversion and decay, with the load they make
+static void ps_rvalue(Parser *p, Operand *op) {
+  if (!p->emit || op->kind != OK_LVAL) {
+    ps_rvalue_check(p, op);
+    return;
+  }
+  Operand before = *op;
+  ps_rvalue_check(p, op);
+  if (op->kind != OK_RVAL) {
+    return;
+  }
+  u8 k = type_kind(&p->tt, before.type);
+  u32 addr = ps_addr(p, &before);
+  if (k == TY_ARRAY || k == TY_FUNC) {
+    op->val = addr;
+  } else if (before.flags & OF_BITFIELD) {
+    op->val = ps_load_bits(p, addr, &before);
+  } else {
+    op->val = ps_load(p, addr, before.type);
+  }
+}
+
+// An implicit conversion, with the instructions it makes
+static bool ps_convert(Parser *p, Operand *op, TypeId to, u32 ctx) {
+  Operand before = *op;
+  bool ok = ps_convert_check(p, op, to, ctx);
+  if (ok && p->emit && op->kind == OK_RVAL) {
+    TypeId tu = ps_strip(p, to);
+    if (type_kind(&p->tt, tu) == TY_UNION && !ps_is_mem(p, before.type)) {
+      // A transparent union: the value in a union of its own
+      u32 tmp = ps_temp(p, tu);
+      Operand lv = {.type = before.type, .kind = OK_LVAL, .val = tmp};
+      ps_store(p, &lv, ps_val(p, &before));
+      op->val = tmp;
+    } else {
+      op->val = ps_cvt(p, ps_val(p, &before), before.type, op->type);
+    }
+  }
+  return ok;
+}
+
+// --------------------------------------
+// Calls
+//
+// Calls follow Apple's arm64 ABI. An argument goes in the next general or
+// floating-point register, or on the stack at its natural size and
+// alignment once they run out. A struct of up to 4 floats or doubles goes in
+// floating-point registers; another of up to 16 bytes in general ones; a
+// bigger one by reference, to a copy. Variadic arguments all go on the
+// stack, 8 bytes each.
+
+typedef struct {
+  u32 ngrn, nsrn, nsaa;
+} PsAbi;
+
+static bool ps_hfa_rec(Parser *p, TypeId t, TypeId *base, u32 *count) {
+  t = ps_strip(p, t);
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_FLOAT || k == TY_DOUBLE || k == TY_LDOUBLE) {
+    TypeId b = k == TY_FLOAT ? T_FLOAT : T_DOUBLE;
+    if (*base != 0 && *base != b) {
+      return false;
+    }
+    *base = b;
+    *count += 1;
+    return *count <= 4;
+  }
+  if (k == TY_ARRAY) {
+    if (!type_is_complete(&p->tt, t)) {
+      return false;
+    }
+    u64 n = type_array_length(&p->tt, t);
+    u32 c = 0;
+    if (!ps_hfa_rec(p, type_base(&p->tt, t), base, &c)) {
+      return false;
+    }
+    *count += c * (u32)n;
+    return n <= 4 && *count <= 4;
+  }
+  if (k == TY_STRUCT || k == TY_UNION) {
+    if (!type_is_complete(&p->tt, t)) {
+      return false;
+    }
+    const TagInfo *info = type_tag(&p->tt, t);
+    const Field *fs = type_fields(&p->tt);
+    u32 most = 0;
+    for (u32 i = 0; i < info->field_count; i++) {
+      const Field *f = &fs[info->field_start + i];
+      if (f->flags & FF_BITFIELD) {
+        return false;
+      }
+      u32 c = 0;
+      if (!ps_hfa_rec(p, f->type, base, &c)) {
+        return false;
+      }
+      if (k == TY_STRUCT) {
+        *count += c;
+      } else if (c > most) {
+        most = c;
+      }
+    }
+    *count += most;
+    return *count <= 4;
+  }
+  return false;
+}
+
+// Whether t is a homogeneous floating-point aggregate: count members of
+// type *elem
+static bool ps_hfa(Parser *p, TypeId t, TypeId *elem, u32 *count) {
+  TypeId base = 0;
+  u32 c = 0;
+  if (!ps_hfa_rec(p, t, &base, &c) || c == 0 || c > 4) {
+    return false;
+  }
+  if (type_size(&p->tt, ps_strip(p, t)) != c * type_size(&p->tt, base)) {
+    return false;
+  }
+  *elem = base;
+  *count = c;
+  return true;
+}
+
+static u32 ps_align_up(u32 v, u32 a) {
+  return (v + a - 1) & ~(a - 1);
+}
+
+// Where an argument or parameter of type t goes: its location word, *aux
+// its size, *byref when a struct goes by reference
+static u32 ps_abi_place(Parser *p, PsAbi *s, TypeId t, bool anon, u32 *aux, bool *byref) {
+  t = ps_strip(p, t);
+  *byref = false;
+  u32 size = (u32)type_size(&p->tt, t);
+  if (ps_is_mem(p, t)) {
+    TypeId e;
+    u32 cnt;
+    if (!anon && ps_hfa(p, t, &e, &cnt)) {
+      u32 es = (u32)type_size(&p->tt, e);
+      if (s->nsrn + cnt <= 8) {
+        u32 w = ir_loc(LOC_FPR_AGG, s->nsrn, cnt);
+        s->nsrn += cnt;
+        *aux = es;
+        return w;
+      }
+      s->nsrn = 8;
+      s->nsaa = ps_align_up(s->nsaa, 8);
+      u32 w = ir_loc(LOC_STACK_AGG, 0, s->nsaa);
+      *aux = size;
+      s->nsaa += ps_align_up(size, 8);
+      return w;
+    }
+    if (size > 16) {
+      *byref = true;
+      size = 8;
+      goto scalar;
+    }
+    u32 n = (size + 7) / 8;
+    if (!anon) {
+      if (type_align(&p->tt, t) == 16 && (s->ngrn & 1)) {
+        s->ngrn++;
+      }
+      if (s->ngrn + n <= 8) {
+        u32 w = ir_loc(LOC_GPR_AGG, s->ngrn, 0);
+        s->ngrn += n;
+        *aux = size;
+        return w;
+      }
+      s->ngrn = 8;
+    }
+    s->nsaa = ps_align_up(s->nsaa, type_align(&p->tt, t) == 16 ? 16 : 8);
+    u32 w = ir_loc(LOC_STACK_AGG, 0, s->nsaa);
+    *aux = size;
+    s->nsaa += ps_align_up(size, 8);
+    return w;
+  }
+scalar:
+  if (anon) {
+    s->nsaa = ps_align_up(s->nsaa, 8);
+    u32 w = ir_loc(LOC_STACK, 0, s->nsaa);
+    *aux = 8;
+    s->nsaa += 8;
+    return w;
+  }
+  bool fl = !*byref && ps_is_float_ir(ps_irty(p, t));
+  if (fl && s->nsrn < 8) {
+    *aux = size;
+    return ir_loc(LOC_FPR, s->nsrn++, 0);
+  }
+  if (!fl && s->ngrn < 8) {
+    *aux = size;
+    return ir_loc(LOC_GPR, s->ngrn++, 0);
+  }
+  if (size == 0) {
+    size = 1;
+  }
+  s->nsaa = ps_align_up(s->nsaa, size > 8 ? 8 : size);
+  u32 w = ir_loc(LOC_STACK, 0, s->nsaa);
+  *aux = size;
+  s->nsaa += size;
+  return w;
+}
+
+// Where a result of type t comes back: the location word and *aux
+static u32 ps_abi_ret(Parser *p, TypeId t, u32 *aux) {
+  t = ps_strip(p, t);
+  *aux = 0;
+  if (type_is_void(t)) {
+    return ir_loc(LOC_NONE, 0, 0);
+  }
+  if (ps_is_mem(p, t)) {
+    TypeId e;
+    u32 cnt;
+    u32 size = (u32)type_size(&p->tt, t);
+    if (ps_hfa(p, t, &e, &cnt)) {
+      *aux = (u32)type_size(&p->tt, e);
+      return ir_loc(LOC_FPR_AGG, 0, cnt);
+    }
+    *aux = size;
+    return size > 16 ? ir_loc(LOC_X8, 0, 0) : ir_loc(LOC_GPR_AGG, 0, 0);
+  }
+  *aux = (u32)type_size(&p->tt, t);
+  return ps_is_float_ir(ps_irty(p, t)) ? ir_loc(LOC_FPR, 0, 0) : ir_loc(LOC_GPR, 0, 0);
+}
+
+// The default argument promotions
+static TypeId ps_arg_promote(Parser *p, TypeId t) {
+  t = ps_strip(p, t);
+  if (type_is_integer(&p->tt, t)) {
+    return type_promote(&p->tt, t);
+  }
+  if (TY_UNQUAL(t) == T_FLOAT) {
+    return T_DOUBLE;
+  }
+  return t;
+}
+
+// Emits a call of callee, a pointer to a function of type ft, with the n
+// rvalue arguments; returns the result's value
+static u32 ps_gen_call(Parser *p, u32 callee, TypeId ft, const Operand *args, u32 n) {
+  if (!p->emit) {
+    return 0;
+  }
+  const Type *fr = type_rec(&p->tt, ft);
+  bool proto = (fr->flags & TF_PROTO) != 0;
+  bool variadic = (fr->flags & TF_VARIADIC) != 0;
+  const u32 *pp = (const u32 *)(void *)p->tt.params.data + fr->extra;
+  u32 nparams = pp[0];
+  const u32 *params = pp + 1;
+  PsAbi s = {0};
+  u64 start = p->call_words.len;
+  BufAppend(&p->call_words, &n, 4);
+  for (u32 i = 0; i < n; i++) {
+    TypeId t;
+    u32 v = ps_val(p, &args[i]);
+    if (proto && i < nparams) {
+      t = params[i];
+    } else {
+      t = ps_arg_promote(p, args[i].type);
+      v = ps_cvt(p, v, args[i].type, t);
+    }
+    bool anon = variadic && i >= nparams;
+    u32 aux;
+    bool byref;
+    u32 w = ps_abi_place(p, &s, t, anon, &aux, &byref);
+    if (byref) {
+      u32 tmp = ps_temp(p, ps_strip(p, t));
+      ps_copy(p, tmp, v, type_size(&p->tt, ps_strip(p, t)));
+      v = tmp;
+    } else if (anon && !ps_is_mem(p, t) && ps_irty(p, t) == IR_I32) {
+      v = ps_cvt(p, v, t, ps_signed(p, t) ? T_LONG : T_ULONG);
+    }
+    ir_use(&p->ir, v);
+    u32 words[3] = {v, w, aux};
+    BufAppend(&p->call_words, words, sizeof(words));
+  }
+  TypeId rt = ps_strip(p, fr->base);
+  u32 raux;
+  u32 rw = ps_abi_ret(p, rt, &raux);
+  u32 dest = 0;
+  if (ps_is_mem(p, rt)) {
+    dest = ps_temp(p, rt);
+    ir_use(&p->ir, dest);
+  }
+  u32 rwords[3] = {rw, raux, dest};
+  BufAppend(&p->call_words, rwords, sizeof(rwords));
+  u32 at = ir_extra_add(&p->ir, (const u32 *)(void *)(p->call_words.data + start),
+                        (u32)((p->call_words.len - start) / 4));
+  p->call_words.len = start;
+  u32 r = ir_emit(&p->ir, IR_CALL, ps_is_mem(p, rt) ? IR_VOID : ps_irty(p, rt), 0, callee, at);
+  if (dest != 0) {
+    return dest;
+  }
+  if (type_is_integer(&p->tt, rt) && ps_bits(p, rt) < 32) {
+    // The callee need not extend a narrow result
+    if (type_int_kind(&p->tt, rt) == TY_BOOL) {
+      r = ps_e(p, IR_AND, IR_I32, 0, r, ps_k(p, IR_I32, 1));
+    } else {
+      r = ps_e(p, IR_EXT, IR_I32, ps_lg(ps_bits(p, rt) / 8) | (ps_signed(p, rt) ? MW_SIGNED : 0), r, 0);
+    }
+  }
+  return r;
+}
+
+// return, with the value op converted to the result type, or none
+static void ps_gen_return(Parser *p, const Operand *op) {
+  if (!p->emit) {
+    return;
+  }
+  TypeId t = ps_strip(p, p->fn_ret);
+  if (op == NULL || type_is_void(t) || op->kind == OK_ERROR) {
+    if (p->fn_is_main && type_is_integer(&p->tt, t)) {
+      u32 v = ps_k(p, IR_I32, 0);
+      ir_use(&p->ir, v);
+      u32 w[3] = {ir_loc(LOC_GPR, 0, 0), 4, v};
+      ir_emit(&p->ir, IR_RET, IR_VOID, 0, 0, ir_extra_add(&p->ir, w, 3));
+      return;
+    }
+    ir_emit(&p->ir, IR_RET, IR_VOID, 0, 0, 0);
+    return;
+  }
+  u32 v = ps_val(p, op);
+  u32 aux;
+  u32 rw = ps_abi_ret(p, t, &aux);
+  if (IR_LOC_KIND(rw) == LOC_X8) {
+    u32 dst = ps_e(p, IR_LOAD, IR_I64, MW_64, ps_slot_addr(p, p->ret_slot), 0);
+    ps_copy(p, dst, v, type_size(&p->tt, t));
+    ir_emit(&p->ir, IR_RET, IR_VOID, 0, 0, 0);
+    return;
+  }
+  ir_use(&p->ir, v);
+  u32 w[3] = {rw, aux, v};
+  ir_emit(&p->ir, IR_RET, IR_VOID, 0, 0, ir_extra_add(&p->ir, w, 3));
+}
+
+// --------------------------------------
+// Static data
+//
+// An initializer of static storage is written into p->data, from the
+// offset its object starts at, with its relocations in p->data_relocs, and
+// copied into the object once the object's size is known.
+
+typedef struct {
+  u32 offset; // in the object
+  u32 sym;
+  i64 addend;
+} PsReloc;
+
+// Writes n bytes at off in the static object being initialized
+static void ps_data_put(Parser *p, u64 off, const void *src, u64 n) {
+  u64 at = p->init.data_start + off;
+  if (p->data.len < at + n) {
+    u64 old = p->data.len;
+    BufExtend(&p->data, at + n - old);
+    memset(p->data.data + old, 0, at + n - old);
+  }
+  memcpy(p->data.data + at, src, n);
+}
+
+// Writes the value of a converted scalar initializer at off in the object
+// being initialized, or stores it there for an automatic object
+static void ps_init_write(Parser *p, Operand *op, TypeId t) {
+  if (!p->init.on || op->kind == OK_ERROR) {
+    return;
+  }
+  u64 off = p->init.base + p->init.cur;
+  const Field *bf = p->init.field;
+  TypeId st = ps_strip(p, t);
+  if (!p->init.is_static) {
+    if (!p->emit) {
+      return;
+    }
+    u32 base = ps_add_off(p, ps_slot_addr(p, p->init.slot), (i64)off);
+    Operand lv = {.type = t, .kind = OK_LVAL, .val = base};
+    if (bf != NULL) {
+      lv.flags = OF_BITFIELD;
+      lv.bit_width = bf->bit_width;
+      lv.bit_off = p->init.bit_off;
+      lv.bit_unit = p->init.bit_unit;
+      lv.val = ps_add_off(p, ps_slot_addr(p, p->init.slot), (i64)(off - p->init.bit_back));
+    }
+    ps_store(p, &lv, ps_val(p, op));
+    return;
+  }
+  u64 size = type_size(&p->tt, st);
+  if (op->kind == OK_CONST) {
+    u8 ty = ps_irty(p, st);
+    u8 bytes[8] = {0};
+    if (ty == IR_F64) {
+      memcpy(bytes, &op->v.f, 8);
+    } else if (ty == IR_F32) {
+      float f = (float)op->v.f;
+      memcpy(bytes, &f, 4);
+    } else {
+      memcpy(bytes, &op->v.u, 8);
+    }
+    if (bf != NULL) {
+      // Merge the field's bits into what is there
+      u64 v = op->v.u;
+      for (u32 i = 0; i < bf->bit_width; i++) {
+        u32 pos = bf->bit_offset + i;
+        u64 at = off + pos / 8;
+        u8 cur = 0;
+        if (p->init.data_start + at < p->data.len) {
+          cur = p->data.data[p->init.data_start + at];
+        }
+        u8 bit = (u8)(1u << (pos % 8));
+        cur = (u8)(((v >> i) & 1) ? (cur | bit) : (cur & ~bit));
+        ps_data_put(p, at, &cur, 1);
+      }
+      return;
+    }
+    ps_data_put(p, off, bytes, size > 8 ? 8 : size);
+    return;
+  }
+  if (op->kind == OK_ADDR) {
+    u64 v = op->sym == 0 ? op->v.u : 0;
+    ps_data_put(p, off, &v, size > 8 ? 8 : size);
+    if (op->sym != 0) {
+      PsReloc r = {.offset = (u32)off, .sym = ps_sym(p, op->sym), .addend = op->v.i};
+      BufAppend(&p->data_relocs, &r, sizeof(r));
+    }
+    return;
+  }
+  if (op->kind == OK_RVAL && !(op->flags & OF_RUNTIME)) {
+    ps_unsupported(p, op->loc, "this static initializer");
+  }
+}
+
+// Writes a string literal into a char array at the current offset
+static void ps_init_write_string(Parser *p, TypeId array, const Operand *op) {
+  if (!p->init.on || p->obj == NULL) {
+    return;
+  }
+  u64 n = type_size(&p->tt, op->type);
+  if (type_is_complete(&p->tt, array) && type_size(&p->tt, array) < n) {
+    n = type_size(&p->tt, array);
+  }
+  u64 off = p->init.base + p->init.cur;
+  if (p->init.is_static) {
+    ps_data_put(p, off, ps_string_bytes(p, op), n);
+    return;
+  }
+  if (!p->emit) {
+    return;
+  }
+  u32 dst = ps_add_off(p, ps_slot_addr(p, p->init.slot), (i64)off);
+  ps_copy(p, dst, ps_e(p, IR_SYM, IR_I64, 0, op->sym & ~PS_SYM_ANON, 0), n);
+}
+
+// Starts writing the static object for sym; returns the saved state
+static PsInit ps_static_begin(Parser *p) {
+  PsInit saved = p->init;
+  p->init = (PsInit){.on = p->obj != NULL,
+                     .is_static = true,
+                     .data_start = p->data.len,
+                     .reloc_start = p->data_relocs.len,
+                     .saved_emit = p->emit};
+  p->emit = false;
+  return saved;
+}
+
+// Ends a static object of type t: defines sym with its bytes
+static void ps_static_end(Parser *p, PsInit saved, u32 sym, TypeId t) {
+  bool on = p->init.on;
+  u64 start = p->init.data_start, rstart = p->init.reloc_start;
+  p->emit = p->init.saved_emit;
+  p->init = saved;
+  if (!on || p->errors > 0) {
+    p->data.len = start;
+    p->data_relocs.len = rstart;
+    return;
+  }
+  u64 size = type_is_complete(&p->tt, t) ? type_size(&p->tt, t) : 0;
+  if (p->data.len < start + size) {
+    u64 old = p->data.len;
+    BufExtend(&p->data, start + size - old);
+    memset(p->data.data + old, 0, start + size - old);
+  }
+  bool relocs = p->data_relocs.len > rstart;
+  bool is_const = (TY_QUALS(t) & TQ_CONST) != 0;
+  if (type_kind(&p->tt, t) == TY_ARRAY) {
+    TypeId e = t;
+    while (type_kind(&p->tt, e) == TY_ARRAY) {
+      e = type_base(&p->tt, e);
+    }
+    is_const = (TY_QUALS(e) & TQ_CONST) != 0;
+  }
+  ObjSection sec = is_const ? (relocs ? SEC_DCONST : SEC_CONST) : SEC_DATA;
+  u32 align = type_is_complete(&p->tt, t) ? type_align(&p->tt, t) : 1;
+  u32 at = obj_define(p->obj, sym, sec, align);
+  BufAppend(&p->obj->bytes[sec], p->data.data + start, size);
+  const PsReloc *r = (const PsReloc *)(void *)(p->data_relocs.data + rstart);
+  u32 nr = (u32)((p->data_relocs.len - rstart) / sizeof(PsReloc));
+  for (u32 k = 0; k < nr; k++) {
+    if (r[k].offset + 8 <= size) {
+      obj_reloc(p->obj, sec, at + r[k].offset, r[k].sym, (i32)r[k].addend, RL_ABS64);
+    }
+  }
+  p->data.len = start;
+  p->data_relocs.len = rstart;
+}
+
+// Defines sym as a zero-filled object of type t
+static void ps_define_bss(Parser *p, u32 sym, TypeId t) {
+  if (p->obj == NULL || (obj_sym(p->obj, sym)->flags & SYM_DEFINED)) {
+    return;
+  }
+  u64 size = type_is_complete(&p->tt, t) ? type_size(&p->tt, t) : 0;
+  u32 align = type_is_complete(&p->tt, t) ? type_align(&p->tt, t) : 1;
+  u32 at = obj_align(p->obj, SEC_BSS, align);
+  ObjSym *x = obj_sym(p->obj, sym);
+  x->sec = SEC_BSS + 1;
+  x->value = at;
+  x->flags |= SYM_DEFINED;
+  p->obj->bss_size += size ? size : 1;
+}
+
+// Starts initializing an automatic object in slot; returns the saved state
+static PsInit ps_auto_begin(Parser *p, u32 slot, TypeId t) {
+  PsInit saved = p->init;
+  p->init = (PsInit){.on = p->emit, .slot = slot};
+  if (p->emit && ps_is_mem(p, t)) {
+    u32 addr = ps_slot_addr(p, slot);
+    p->init.zero = ps_e(p, IR_ZERO, IR_VOID, 0, addr,
+                        type_is_complete(&p->tt, t) ? (u32)type_size(&p->tt, t) : 0);
+  }
+  return saved;
+}
+
+// Ends an automatic object's initializer; t is its type, now complete
+static void ps_auto_end(Parser *p, PsInit saved, TypeId t) {
+  if (p->emit && type_is_complete(&p->tt, t)) {
+    u32 size = (u32)type_size(&p->tt, t);
+    ir_slots(&p->ir)[p->init.slot].size = size ? size : 1;
+    if (p->init.zero) {
+      ir_insts(&p->ir)[p->init.zero].b = size;
+    }
+  }
+  p->init = saved;
+}
+
+// The storage unit a bit-field at byte off of a record of type rec is
+// accessed through: its offset back from off, its size, and the field's bit
+// in it
+static void ps_bit_unit(Parser *p, TypeId rec, u32 off, const Field *f, u32 *back,
+                        u8 *unit, u8 *bit) {
+  u32 s = (u32)type_size(&p->tt, ps_strip(p, f->type));
+  u64 total = (u64)off * 8 + f->bit_offset;
+  u64 rsize = type_size(&p->tt, ps_strip(p, rec));
+  if (s >= 1 && s <= 8) {
+    u64 ustart = total / (s * 8) * s;
+    if (total + f->bit_width <= (ustart + s) * 8 && ustart + s <= rsize) {
+      *back = off - (u32)ustart;
+      *unit = (u8)s;
+      *bit = (u8)(total - ustart * 8);
+      return;
+    }
+  }
+  u32 need = (f->bit_offset + f->bit_width + 7) / 8;
+  u32 u = need <= 1 ? 1 : need <= 2 ? 2 : need <= 4 ? 4 : 8;
+  *back = 0;
+  *unit = (u8)u;
+  *bit = f->bit_offset;
+}
+
+// --------------------------------------
+// Functions
+
+// The block a label starts
+static u32 ps_label_block(Parser *p, u32 name) {
+  Label *l = &p->labels[name];
+  if (l->block == 0 && p->gen_fn) {
+    l->block = ir_block_new(&p->ir) + 1;
+  }
+  return l->block - 1;
+}
+
+// The symbol a label's address is taken through
+static u32 ps_label_sym(Parser *p, u32 name) {
+  Label *l = &p->labels[name];
+  if (l->sym == 0 && p->obj != NULL) {
+    l->sym = obj_sym_anon(p->obj, "l_fcc.label") + 1;
+    u32 pair[2] = {l->sym - 1, ps_label_block(p, name)};
+    BufAppend(&p->label_syms, pair, sizeof(pair));
+  }
+  return l->sym ? l->sym - 1 : 0;
+}
+
+// Starts a function's IR: its parameters stored in slots of their own
+static void ps_gen_begin(Parser *p, u32 fn, TypeId ft, u32 pstart, u32 pcount) {
+  ir_begin(&p->ir, ps_decl(p, fn)->loc);
+  BufReset(&p->label_syms);
+  p->emit = true;
+  p->gen_fn = true;
+  p->brk = p->cont = 0;
+  const Decl *fd = ps_decl(p, fn);
+  const u8 *nm = ident_name(p->idents, fd->name);
+  p->fn_is_main = StrLen(nm) == 4 && memcmp(nm, "main", 4) == 0;
+  PsAbi s = {0};
+  TypeId rt = ps_strip(p, type_base(&p->tt, ft));
+  u32 raux;
+  if (IR_LOC_KIND(ps_abi_ret(p, rt, &raux)) == LOC_X8) {
+    p->ret_slot = ir_slot(&p->ir, 8, 8);
+    u32 v = ps_e(p, IR_ARG, IR_I64, 0, ir_loc(LOC_X8, 0, 0), 0);
+    ps_e(p, IR_STORE, IR_VOID, MW_64, ps_slot_addr(p, p->ret_slot), v);
+  }
+  for (u32 k = 0; k < pcount; k++) {
+    u32 di = ps_param_pairs(p)[pstart + 2 * k + 1];
+    Decl *x = ps_decl(p, di);
+    TypeId t = ps_strip(p, x->type);
+    u64 size = type_is_complete(&p->tt, t) ? type_size(&p->tt, t) : 8;
+    u32 slot = ir_slot(&p->ir, size, type_is_complete(&p->tt, t) ? type_align(&p->tt, t) : 8);
+    x->spare = slot + 1;
+    u32 aux;
+    bool byref;
+    u32 w = ps_abi_place(p, &s, t, false, &aux, &byref);
+    u32 kind = IR_LOC_KIND(w);
+    u32 dst = ps_slot_addr(p, slot);
+    if (byref) {
+      u32 ptr;
+      if (kind == LOC_STACK) {
+        ptr = ps_e(p, IR_ARG, IR_I64, 8, w, 0);
+      } else {
+        ptr = ps_e(p, IR_ARG, IR_I64, 0, w, 0);
+      }
+      ps_copy(p, dst, ptr, size);
+    } else if (kind == LOC_GPR_AGG || kind == LOC_FPR_AGG || kind == LOC_STACK_AGG) {
+      ps_e(p, IR_ARG, IR_VOID, kind == LOC_FPR_AGG ? (u8)aux : (u8)size, w, dst);
+    } else {
+      u8 ty = ps_irty(p, t);
+      u8 fl = 0;
+      if (kind == LOC_STACK) {
+        fl = (u8)(aux | (ps_signed(p, t) ? 0x10 : 0));
+      }
+      u32 v = ps_e(p, IR_ARG, ty, fl, w, 0);
+      ps_e(p, IR_STORE, IR_VOID, ps_mw(p, t) & ~MW_VOLATILE, dst, v);
+    }
+  }
+  p->va_named = s.nsaa;
+}
+
+// Ends a function: compiles its IR into the object
+static void ps_gen_end(Parser *p, u32 fn) {
+  if (p->ir.open) {
+    ps_gen_return(p, NULL);
+  }
+  p->emit = false;
+  p->gen_fn = false;
+  if (p->errors > 0 || p->obj == NULL) {
+    return;
+  }
+  u32 sym = ps_decl_sym(p, fn);
+  Decl *fd = ps_decl(p, fn);
+  ObjSym *x = obj_sym(p->obj, sym);
+  if (fd->linkage == LINK_EXTERNAL) {
+    x->flags |= SYM_EXTERN;
+    if ((fd->flags & DF_INLINE) && !(fd->spare8 & PS_DECL_EXTDEF)) {
+      // C99's inline definition: one copy per program, which the linker
+      // picks
+      x->flags |= SYM_WEAK | SYM_HIDDEN;
+    }
+  }
+  if (p->print_ir != NULL) {
+    const u8 *nm = ident_name(p->idents, fd->name);
+    char name[256];
+    u32 n = StrLen(nm) < 255 ? StrLen(nm) : 255;
+    memcpy(name, nm, n);
+    name[n] = 0;
+    ir_print(&p->ir, p->obj, name, p->print_ir);
+  }
+  if (!a64_function(&p->a64, &p->ir, p->obj, sym)) {
+    ps_error(p, fd->loc, "function '%.*s' has a frame too large for fastcc",
+             PS_NAME(p, fd->name));
+    return;
+  }
+  // Labels whose addresses are taken: what refers to them refers to the
+  // function, at their offset. A symbol of their own would split the
+  // function in two for the linker.
+  u32 nl = (u32)(p->label_syms.len / 8);
+  if (nl == 0) {
+    return;
+  }
+  const u32 *ls = (const u32 *)(void *)p->label_syms.data;
+  const u32 *bpos = (const u32 *)(void *)p->a64.block_pos.data;
+  for (u32 sec = 0; sec < SEC_COUNT; sec++) {
+    ObjReloc *r = (ObjReloc *)(void *)p->obj->relocs[sec].data;
+    u32 nr = (u32)(p->obj->relocs[sec].len / sizeof(ObjReloc));
+    for (u32 j = 0; j < nr; j++) {
+      for (u32 k = 0; k < nl; k++) {
+        if (r[j].sym == ls[2 * k]) {
+          u32 pos = bpos[ls[2 * k + 1]];
+          r[j].sym = sym;
+          r[j].addend += (i32)(pos == UINT32_MAX ? 0 : pos * 4);
+          break;
+        }
+      }
+    }
+  }
+}
+
+// At the end of a unit: tentative definitions that got no initializer
+static void ps_gen_unit_end(Parser *p) {
+  if (p->obj == NULL || p->errors > 0) {
+    return;
+  }
+  const u32 *td = (const u32 *)(void *)p->tentatives.data;
+  for (u32 k = 0; k < (u32)(p->tentatives.len / 4); k++) {
+    Decl *x = ps_decl(p, td[k]);
+    u32 s = ps_decl_sym(p, td[k]);
+    if (!(obj_sym(p->obj, s)->flags & SYM_DEFINED)) {
+      ps_define_bss(p, s, x->type);
+    }
+  }
+}
 
 // --------------------------------------
 // Declaration specifiers
@@ -1063,7 +2460,10 @@ static TypeId ps_typeof(Parser *p, bool unqual) {
     t = ps_type_name(p);
   } else {
     Operand op;
+    bool saved = p->emit;
+    p->emit = false;
     ps_expr(p, &op);
+    p->emit = saved;
     t = op.type;
     if (op.flags & OF_BITFIELD) {
       ps_error(p, loc, "invalid application of 'typeof' to bit-field");
@@ -1699,6 +3099,8 @@ static void ps_attribute(Parser *p, Attrs *a) {
     a->flags |= AT_OVERLOADABLE;
   } else if (strcmp(name, "weak") == 0) {
     a->flags |= AT_WEAK;
+  } else if (strcmp(name, "gnu_inline") == 0) {
+    a->flags |= AT_GNU_INLINE;
   } else if (strcmp(name, "may_alias") == 0) {
     a->flags |= AT_MAY_ALIAS;
   } else if (strcmp(name, "unavailable") == 0) {
@@ -1850,7 +3252,10 @@ static void ps_attributes(Parser *p, Attrs *a) {
 }
 
 // GNU asm labels: __asm__("name"), after a declarator
+// asm("name") after a declarator: the name the object file gives it, kept
+// in asm_label
 static void ps_asm_label(Parser *p) {
+  BufReset(&p->asm_label);
   if (!ps_is_kw(p, ID_ASM)) {
     return;
   }
@@ -1860,9 +3265,24 @@ static void ps_asm_label(Parser *p) {
     ps_expected(p, "string literal");
   }
   while (ps_is(p, TOK_STRING)) {
+    u32 len;
+    const u8 *sp = pp_spelling(p->pp, &p->tok, &len);
+    // A plain literal: the spelling between its quotes
+    if (len >= 2 && sp[0] == '"') {
+      BufAppend(&p->asm_label, sp + 1, len - 2);
+    }
     ps_advance(p);
   }
   ps_expect(p, TOK_RPAREN);
+}
+
+// Gives the name declared with an asm label that symbol name
+static void ps_apply_asm_label(Parser *p, u32 name) {
+  if (p->asm_label.len == 0 || p->obj == NULL || name == 0 || p->syms[name] != 0) {
+    return;
+  }
+  p->syms[name] = obj_sym_new2(p->obj, "", 0, p->asm_label.data, (u32)p->asm_label.len, 0);
+  BufAppend(&p->sym_names, &name, sizeof(name));
 }
 
 // --------------------------------------
@@ -2976,6 +4396,23 @@ static u32 ps_linked_decl(const Parser *p, u32 d) {
 }
 
 // Declares what a declarator names. Returns the declaration's index.
+// The PS_DECL_* bits a declaration gives
+static u8 ps_decl_bits(const DeclSpec *ds, u8 sc, const Attrs *attrs) {
+  u8 bits = 0;
+  if (attrs->flags & AT_GNU_INLINE) {
+    // GNU's inline: extern inline makes no external definition
+    if (!(ds->is_inline && sc == SC_EXTERN)) {
+      bits |= PS_DECL_EXTDEF;
+    }
+  } else if (!ds->is_inline || sc == SC_EXTERN) {
+    bits |= PS_DECL_EXTDEF;
+  }
+  if (attrs->flags & AT_WEAK) {
+    bits |= PS_DECL_WEAK;
+  }
+  return bits;
+}
+
 static u32 ps_declare(Parser *p, const DeclSpec *ds, Declarator *d,
                       bool has_init, bool is_def) {
   char b1[200], b2[200];
@@ -3242,6 +4679,7 @@ static u32 ps_declare(Parser *p, const DeclSpec *ds, Declarator *d,
     if (attrs.flags & AT_UNAVAILABLE) {
       pd->flags |= DF_UNAVAILABLE;
     }
+    pd->spare8 |= ps_decl_bits(ds, sc, &attrs);
     return prev;
   }
   if (kind == DK_FUNC && (pd == NULL || p->depth == 0)) {
@@ -3284,6 +4722,14 @@ static u32 ps_declare(Parser *p, const DeclSpec *ds, Declarator *d,
                                  .linkage = linkage,
                                  .depth = p->depth,
                                  .shadow = prev});
+  ps_decl(p, di)->spare8 = ps_decl_bits(ds, sc, &attrs);
+  if (linkage != LINK_NONE && prev != 0 && !same_scope) {
+    // The same object or function as one declared elsewhere: its bits too
+    u32 linked = ps_linked_decl(p, prev);
+    if (linked != 0) {
+      ps_decl(p, di)->spare8 |= ps_decl(p, linked)->spare8;
+    }
+  }
   ps_bind(p, 0, name, di);
   return di;
 }
@@ -3417,6 +4863,22 @@ static void ps_skip_bad_init(Parser *p, u32 errors_before) {
   }
 }
 
+// The slot of an automatic variable, made at its declaration
+static u32 ps_local_slot(Parser *p, u32 di) {
+  Decl *x = ps_decl(p, di);
+  if (x->spare == 0) {
+    TypeId t = ps_strip(p, x->type);
+    if (type_kind(&p->tt, t) == TY_ARRAY && (type_rec(&p->tt, t)->flags & TF_VLA)) {
+      ps_unsupported(p, x->loc, "variable-length arrays");
+    }
+    bool complete = type_is_complete(&p->tt, t);
+    u64 size = complete ? type_size(&p->tt, t) : 1;
+    u32 align = complete ? type_align(&p->tt, t) : 1;
+    x->spare = ir_slot(&p->ir, size ? size : 1, align) + 1;
+  }
+  return x->spare - 1;
+}
+
 // The declarators of a declaration whose specifiers are parsed
 static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
   bool first = true;
@@ -3486,6 +4948,9 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
     if (!ds->auto_type) {
       di = ps_declare(p, ds, &d, has_init, has_init && ds->storage != SC_EXTERN);
     }
+    if (di != 0 && ps_decl(p, di)->linkage != LINK_NONE) {
+      ps_apply_asm_label(p, d.name);
+    }
     Decl *x = di ? ps_decl(p, di) : NULL;
     u32 init_errors = p->pp->errors;
     if (has_init && (d.invalid || ds->ts == TS_ERROR)) {
@@ -3505,6 +4970,15 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
         }
         d.type = TY_UNQUAL(op.type) | ds->quals;
         di = ps_declare(p, ds, &d, true, true);
+        if (di != 0 && op.kind != OK_ERROR) {
+          if (is_static) {
+            ps_unsupported(p, d.loc, "static __auto_type variables");
+          } else if (p->emit) {
+            u32 slot = ps_local_slot(p, di);
+            Operand lv = {.type = d.type, .kind = OK_LVAL, .val = ps_slot_addr(p, slot)};
+            ps_store(p, &lv, ps_val(p, &op));
+          }
+        }
       } else {
         TypeId t = x ? x->type : d.type;
         bool bad = x == NULL || x->kind != DK_VAR || d.invalid;
@@ -3522,7 +4996,24 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
         }
         (void)iloc;
         p->init_const = false;
-        if (ps_initializer(p, &t, is_static, d.loc) && !bad && x != NULL) {
+        // Where the initializer writes
+        bool gen_static = !bad && is_static && p->obj != NULL && ds->storage != SC_EXTERN;
+        bool gen_auto = !bad && !is_static && p->emit;
+        u32 gsym = 0;
+        PsInit saved = {0};
+        if (gen_static) {
+          gsym = ps_decl_sym(p, di);
+          saved = ps_static_begin(p);
+        } else if (gen_auto) {
+          saved = ps_auto_begin(p, ps_local_slot(p, di), t);
+        }
+        bool done = ps_initializer(p, &t, is_static, d.loc);
+        if (gen_static) {
+          ps_static_end(p, saved, gsym, t);
+        } else if (gen_auto) {
+          ps_auto_end(p, saved, t);
+        }
+        if (done && !bad && x != NULL) {
           ps_decl(p, di)->type = t;
           // Clang folds reads of it where a constant is needed
           if (p->init_const && (TY_QUALS(t) & TQ_CONST) && !(TY_QUALS(t) & TQ_VOLATILE) &&
@@ -3535,6 +5026,17 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
     } else if (x != NULL && x->kind == DK_VAR && !(x->flags & DF_INVALID)) {
       TypeId t = x->type;
       char b[200];
+      if (p->depth > 0 && ds->storage != SC_STATIC && ds->storage != SC_EXTERN) {
+        if (p->emit) {
+          ps_local_slot(p, di);
+        }
+      } else if (p->obj != NULL && ds->storage != SC_EXTERN) {
+        if (p->depth > 0) {
+          ps_define_bss(p, ps_decl_sym(p, di), t);
+        } else {
+          BufAppend(&p->tentatives, &di, sizeof(di));
+        }
+      }
       if (!type_is_complete(&p->tt, t) && ds->storage != SC_EXTERN &&
           TY_UNQUAL(t) != T_VOID && !(type_rec(&p->tt, t)->flags & TF_VLA)) {
         if (type_kind(&p->tt, t) == TY_ARRAY) {
@@ -3717,7 +5219,14 @@ static void ps_function_def(Parser *p, DeclSpec *ds, Declarator *d) {
                ps_type_str(p, x->type, b, sizeof(b)));
     }
   }
+  bool gen = p->obj != NULL && !p->in_block && !p->gen_fn;
+  if (gen) {
+    ps_gen_begin(p, fn, d->type, pstart, pcount);
+  }
   ps_compound_stmt(p, false);
+  if (gen) {
+    ps_gen_end(p, fn);
+  }
   ps_scope_pop(p);
   ps_resolve_labels(p);
   p->fn_ret = saved_ret;
@@ -3781,6 +5290,58 @@ static TypeId ps_init_sub(Parser *p, InitFrame *f) {
   return T_INT;
 }
 
+// The offset of the subobject a frame's index is at, in the frame's object;
+// sets *bf to the member when it is a bit-field
+static u64 ps_init_suboff(Parser *p, const InitFrame *f, const Field **bf) {
+  *bf = NULL;
+  u8 k = type_kind(&p->tt, f->type);
+  if (k == TY_ARRAY || k == TY_VECTOR) {
+    TypeId e = type_base(&p->tt, f->type);
+    return type_is_complete(&p->tt, e) ? f->index * type_size(&p->tt, e) : 0;
+  }
+  if (k != TY_STRUCT && k != TY_UNION) {
+    return 0;
+  }
+  const TagInfo *info = type_tag(&p->tt, f->type);
+  if (f->index >= info->field_count) {
+    return 0;
+  }
+  const Field *x = &type_fields(&p->tt)[info->field_start + f->index];
+  if (x->flags & FF_BITFIELD) {
+    *bf = x;
+  }
+  return x->offset;
+}
+
+// The offset of the element the cursor is at, from the list's object
+static u64 ps_init_offset(Parser *p, const InitFrame *stack, u32 depth) {
+  u64 off = 0;
+  const Field *bf;
+  for (u32 k = 0; k < depth; k++) {
+    off += ps_init_suboff(p, &stack[k], &bf);
+  }
+  return off;
+}
+
+// Points the initializer state at the element the cursor is at
+static void ps_init_cursor(Parser *p, const InitFrame *stack, u32 depth) {
+  if (!p->init.on) {
+    return;
+  }
+  p->init.cur = ps_init_offset(p, stack, depth);
+  const Field *bf;
+  ps_init_suboff(p, &stack[depth - 1], &bf);
+  p->init.field = bf;
+  if (bf != NULL) {
+    u32 back;
+    u8 unit, bit;
+    ps_bit_unit(p, stack[depth - 1].type, bf->offset, bf, &back, &unit, &bit);
+    p->init.bit_back = back;
+    p->init.bit_unit = unit;
+    p->init.bit_off = bit;
+  }
+}
+
 // Whether a char or wide array can be initialized by the string operand
 static bool ps_string_fits(Parser *p, TypeId array, const Operand *op) {
   if (!(op->flags & OF_STRING) || type_kind(&p->tt, array) != TY_ARRAY) {
@@ -3822,7 +5383,9 @@ static void ps_init_scalar_at(Parser *p, Operand *op, TypeId t, bool is_static, 
   }
   if (is_static && (op->flags & OF_RUNTIME) && !(op->flags & OF_ANY)) {
     ps_error(p, expr_loc, "initializer element is not a compile-time constant");
+    return;
   }
+  ps_init_write(p, op, t);
 }
 
 static void ps_init_scalar(Parser *p, Operand *op, TypeId t, bool is_static) {
@@ -4035,7 +5598,12 @@ static void ps_init_element(Parser *p, InitFrame *stack, u32 *depth,
   }
   if (pre == NULL && ps_is(p, TOK_LBRACE)) {
     TypeId sub = ps_init_sub(p, f);
+    u64 saved_base = p->init.base;
+    if (p->init.on) {
+      p->init.base += ps_init_offset(p, stack, *depth);
+    }
     ps_init_braced(p, &sub, is_static);
+    p->init.base = saved_base;
   } else {
     Operand op;
     if (pre != NULL) {
@@ -4058,7 +5626,11 @@ static void ps_init_element(Parser *p, InitFrame *stack, u32 *depth,
       f = &stack[*depth - 1];
       sub = ps_init_sub(p, f);
     }
+    ps_init_cursor(p, stack, *depth);
     if (ps_string_fits(p, sub, &op)) {
+      if (type_is_complete(&p->tt, sub)) {
+        ps_init_write_string(p, sub, &op);
+      }
     } else if (ps_is_aggregate(p, sub) && op.kind != OK_ERROR &&
                !type_compatible(&p->tt, TY_UNQUAL(op.type), TY_UNQUAL(sub))) {
       // A flexible array member or empty struct met by a scalar
@@ -4069,6 +5641,8 @@ static void ps_init_element(Parser *p, InitFrame *stack, u32 *depth,
     } else {
       ps_init_scalar(p, &op, sub, is_static);
     }
+    p->init.cur = 0;
+    p->init.field = NULL;
   }
   f->index++;
   if (f->index > f->max) {
@@ -4134,6 +5708,7 @@ static void ps_init_braced(Parser *p, TypeId *type, bool is_static) {
         (ps_is(p, TOK_RBRACE) ||
          (ps_is(p, TOK_COMMA) && ps_peek(p, 1)->kind == TOK_RBRACE))) {
       ps_init_string(p, type, &op);
+      ps_init_write_string(p, *type, &op);
       ps_accept(p, TOK_COMMA);
       ps_expect(p, TOK_RBRACE);
       return;
@@ -4213,6 +5788,7 @@ static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc) {
   if (k == TY_ARRAY) {
     if (ps_string_fits(p, t, &op)) {
       ps_init_string(p, type, &op);
+      ps_init_write_string(p, *type, &op);
       return true;
     }
     if (op.flags & OF_STRING) {
@@ -4334,7 +5910,7 @@ static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
 }
 
 // Lvalue conversion and decay: what reading the operand gives
-static void ps_rvalue(Parser *p, Operand *op) {
+static void ps_rvalue_check(Parser *p, Operand *op) {
   if (op->kind == OK_ERROR) {
     return;
   }
@@ -4399,7 +5975,7 @@ static bool ps_is_transparent_union(Parser *p, TypeId t) {
 
 // The implicit conversion of an assignment, initialization, argument or
 // return. op is an rvalue. Returns false after an error.
-static bool ps_convert(Parser *p, Operand *op, TypeId to, u32 ctx) {
+static bool ps_convert_check(Parser *p, Operand *op, TypeId to, u32 ctx) {
   if (op->kind == OK_ERROR) {
     return false;
   }
@@ -5167,6 +6743,520 @@ static TypeId ps_generic_result(Parser *p, const u8 *name, u32 len,
 }
 
 // --------------------------------------
+// Builtin calls
+
+static bool ps_str_is(const char *a, const char *b) {
+  while (*a != 0 && *a == *b) {
+    a++;
+    b++;
+  }
+  return *a == *b;
+}
+
+static bool ps_str_prefix(const char *s, const char *pre) {
+  while (*pre != 0) {
+    if (*s++ != *pre++) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static u32 ps_cstr_len(const char *s) {
+  u32 n = 0;
+  while (s[n] != 0) {
+    n++;
+  }
+  return n;
+}
+
+// The object symbol of the external function named s
+static u32 ps_extern_sym(Parser *p, const char *s) {
+  u32 len = ps_cstr_len(s);
+  u32 id = ident_intern(p->pp->lx->idents, (const u8 *)s, len, ident_hash((const u8 *)s, len));
+  return ps_name_sym(p, id, SYM_EXTERN);
+}
+
+// A float value's bits, as an integer of its size
+static u32 ps_fbits(Parser *p, u32 v, u8 ty) {
+  u32 slot = ir_slot(&p->ir, 8, 8);
+  u8 lg = ty == IR_F64 ? 3 : 2;
+  ps_e(p, IR_STORE, IR_VOID, lg, ps_slot_addr(p, slot), v);
+  return ps_e(p, IR_LOAD, ty == IR_F64 ? IR_I64 : IR_I32, lg, ps_slot_addr(p, slot), 0);
+}
+
+// The element type an atomic builtin's pointer argument points to
+static TypeId ps_atomic_elem(Parser *p, const Operand *ptr) {
+  TypeId t = ps_strip(p, ptr->type);
+  if (!type_is_pointer(&p->tt, t)) {
+    return T_INT;
+  }
+  return ps_strip(p, type_base(&p->tt, t));
+}
+
+// Extends an atomic operation's result, zero-extended from its width, to
+// the element's canonical value
+static u32 ps_atomic_result(Parser *p, u32 v, TypeId e) {
+  if (type_is_integer(&p->tt, e) && ps_bits(p, e) < 32 && ps_signed(p, e)) {
+    return ps_e(p, IR_EXT, IR_I32, ps_lg(ps_bits(p, e) / 8) | MW_SIGNED, v, 0);
+  }
+  return v;
+}
+
+// a OP b in the IR type ty, for the read-modify-write builtins
+static u32 ps_atomic_apply(Parser *p, u8 op, u8 ty, u32 a, u32 b) {
+  switch (op) {
+  case IA_ADD:
+    return ps_e(p, IR_ADD, ty, 0, a, b);
+  case IA_SUB:
+    return ps_e(p, IR_SUB, ty, 0, a, b);
+  case IA_AND:
+    return ps_e(p, IR_AND, ty, 0, a, b);
+  case IA_OR:
+    return ps_e(p, IR_OR, ty, 0, a, b);
+  case IA_XOR:
+    return ps_e(p, IR_XOR, ty, 0, a, b);
+  case IA_NAND:
+    return ps_e(p, IR_NOT, ty, 0, ps_e(p, IR_AND, ty, 0, a, b), 0);
+  default:
+    return b;
+  }
+}
+
+static bool ps_atomic_op(const char *s, u8 *op) {
+  static const struct {
+    const char *name;
+    u8 op;
+  } ops[] = {{"add", IA_ADD}, {"sub", IA_SUB}, {"and", IA_AND},  {"or", IA_OR},
+             {"xor", IA_XOR}, {"nand", IA_NAND}, {"max", 255}, {"min", 255}};
+  for (u32 i = 0; i < LEX_COUNT(ops); i++) {
+    if (ps_str_is(s, ops[i].name)) {
+      *op = ops[i].op;
+      return ops[i].op != 255;
+    }
+  }
+  return false;
+}
+
+static u32 ps_gen_overflow(Parser *p, char kind, const Operand *a, const Operand *b,
+                           const Operand *res) {
+  TypeId r = ps_atomic_elem(p, res);
+  u8 ty = ps_irty(p, r);
+  bool sg = ps_signed(p, r);
+  u32 out;
+  u32 ov;
+  if (ps_bits(p, r) <= 32 && ps_bits(p, a->type) <= 32 && ps_bits(p, b->type) <= 32) {
+    // Exact in 64 bits
+    u32 x = ps_cvt(p, ps_val(p, a), a->type, ps_signed(p, a->type) ? T_LONG : T_ULONG);
+    u32 y = ps_cvt(p, ps_val(p, b), b->type, ps_signed(p, b->type) ? T_LONG : T_ULONG);
+    u8 op = kind == '+' ? IR_ADD : kind == '-' ? IR_SUB : IR_MUL;
+    u32 wide = ps_e(p, op, IR_I64, 0, x, y);
+    out = ps_cvt(p, wide, T_LONG, r);
+    u32 back = ps_cvt(p, out, r, T_LONG);
+    ov = ps_e(p, IR_CMP, IR_I64, IC_NE, back, wide);
+  } else {
+    u32 x = ps_cvt(p, ps_val(p, a), a->type, r);
+    u32 y = ps_cvt(p, ps_val(p, b), b->type, r);
+    u32 zero = ps_k(p, ty, 0);
+    if (kind == '+' || kind == '-') {
+      out = ps_e(p, kind == '+' ? IR_ADD : IR_SUB, ty, 0, x, y);
+      if (sg) {
+        u32 t1 = kind == '+' ? ps_e(p, IR_XOR, ty, 0, x, out) : ps_e(p, IR_XOR, ty, 0, x, y);
+        u32 t2 = kind == '+' ? ps_e(p, IR_XOR, ty, 0, y, out) : ps_e(p, IR_XOR, ty, 0, x, out);
+        ov = ps_e(p, IR_CMP, ty, IC_SLT, ps_e(p, IR_AND, ty, 0, t1, t2), zero);
+      } else {
+        ov = kind == '+' ? ps_e(p, IR_CMP, ty, IC_ULT, out, x) : ps_e(p, IR_CMP, ty, IC_ULT, x, y);
+      }
+    } else {
+      out = ps_e(p, IR_MUL, ty, 0, x, y);
+      u32 q = ps_e(p, sg ? IR_SDIV : IR_UDIV, ty, 0, out, x);
+      u32 nz = ps_e(p, IR_CMP, ty, IC_NE, x, zero);
+      ov = ps_e(p, IR_AND, IR_I32, 0, nz, ps_e(p, IR_CMP, ty, IC_NE, q, y));
+      if (sg) {
+        u64 min = ty == IR_I64 ? (u64)1 << 63 : (u64)1 << 31;
+        u32 m1 = ps_k(p, ty, UINT64_MAX), mn = ps_k(p, ty, min);
+        u32 c1 = ps_e(p, IR_AND, IR_I32, 0, ps_e(p, IR_CMP, ty, IC_EQ, x, m1),
+                      ps_e(p, IR_CMP, ty, IC_EQ, y, mn));
+        u32 c2 = ps_e(p, IR_AND, IR_I32, 0, ps_e(p, IR_CMP, ty, IC_EQ, y, m1),
+                      ps_e(p, IR_CMP, ty, IC_EQ, x, mn));
+        ov = ps_e(p, IR_OR, IR_I32, 0, ov, ps_e(p, IR_OR, IR_I32, 0, c1, c2));
+      }
+    }
+  }
+  ps_e(p, IR_STORE, IR_VOID, ps_mw(p, r), ps_val(p, res), out);
+  return ov;
+}
+
+// Emits a call of a builtin; returns its value
+static u32 ps_gen_builtin(Parser *p, const Operand *fn, u32 builtin, const Operand *pairs, u32 n,
+                          u32 loc) {
+  char nm[128];
+  if (builtin == UINT32_MAX) {
+    const u8 *s = ident_name(p->idents, ps_decl(p, fn->decl)->name);
+    u32 len = StrLen(s) < 127 ? StrLen(s) : 127;
+    memcpy(nm, s, len);
+    nm[len] = 0;
+  } else {
+    const char *s = PS_BUILTINS[builtin - 1].name;
+    u32 len = ps_cstr_len(s) < 127 ? ps_cstr_len(s) : 127;
+    memcpy(nm, s, len);
+    nm[len] = 0;
+  }
+#define ARG(i) (&pairs[2 * (i) + 1])
+#define PRE(i) (&pairs[2 * (i)])
+  TypeId ft = type_base(&p->tt, ps_strip(p, fn->type));
+  TypeId rt = ps_strip(p, type_base(&p->tt, ft));
+  u8 rty = ps_irty(p, rt);
+  if (ps_str_is(nm, "__builtin_expect") || ps_str_is(nm, "__builtin_expect_with_probability") ||
+      ps_str_is(nm, "__builtin_assume_aligned") || ps_str_is(nm, "__builtin_extract_return_addr")) {
+    return n > 0 ? ps_val(p, ARG(0)) : 0;
+  }
+  if (ps_str_is(nm, "__builtin_unreachable") || ps_str_is(nm, "__builtin_trap") ||
+      ps_str_is(nm, "__builtin_debugtrap")) {
+    ps_e(p, IR_TRAP, IR_VOID, 0, 0, 0);
+    return 0;
+  }
+  if (ps_str_is(nm, "__builtin_assume") || ps_str_is(nm, "__builtin_prefetch") ||
+      ps_str_is(nm, "__builtin_va_end") || ps_str_is(nm, "__atomic_signal_fence") ||
+      ps_str_is(nm, "__c11_atomic_signal_fence")) {
+    return 0;
+  }
+  if (ps_str_is(nm, "__builtin_va_start") || ps_str_is(nm, "__builtin_c23_va_start")) {
+    ps_store(p, PRE(0), ps_e(p, IR_VAARGS, IR_I64, 0, p->va_named, 0));
+    return 0;
+  }
+  if (ps_str_is(nm, "__builtin_va_copy")) {
+    ps_store(p, PRE(0), ps_val(p, ARG(1)));
+    return 0;
+  }
+  if (ps_str_prefix(nm, "__builtin_bswap")) {
+    u32 v = ps_val(p, ARG(0));
+    if (rty == IR_I64) {
+      return ps_e(p, IR_BSWAP, IR_I64, 0, v, 0);
+    }
+    v = ps_e(p, IR_BSWAP, IR_I32, 0, v, 0);
+    if (ps_str_is(nm, "__builtin_bswap16")) {
+      v = ps_e(p, IR_LSHR, IR_I32, 0, v, ps_k(p, IR_I32, 16));
+    }
+    return v;
+  }
+  if (ps_str_prefix(nm, "__builtin_clz") || ps_str_prefix(nm, "__builtin_ctz") ||
+      ps_str_prefix(nm, "__builtin_popcount") || ps_str_prefix(nm, "__builtin_parity") ||
+      ps_str_prefix(nm, "__builtin_ffs")) {
+    const Operand *a = ARG(0);
+    u8 ty = ps_irty(p, a->type);
+    u32 v = ps_val(p, a);
+    bool shorts = nm[ps_cstr_len(nm) - 1] == 's' && !ps_str_prefix(nm, "__builtin_ffs");
+    u32 r;
+    if (ps_str_prefix(nm, "__builtin_clz")) {
+      r = ps_e(p, IR_CLZ, ty, 0, v, 0);
+      if (shorts) {
+        r = ps_e(p, IR_SUB, IR_I32, 0, r, ps_k(p, IR_I32, 16));
+      }
+    } else if (ps_str_prefix(nm, "__builtin_ctz")) {
+      if (shorts) {
+        v = ps_e(p, IR_OR, IR_I32, 0, v, ps_k(p, IR_I32, 0x10000));
+      }
+      r = ps_e(p, IR_CTZ, ty, 0, v, 0);
+    } else if (ps_str_prefix(nm, "__builtin_ffs")) {
+      u32 c = ps_e(p, IR_ADD, ty, 0, ps_e(p, IR_CTZ, ty, 0, v, 0), ps_k(p, ty, 1));
+      u32 nz = ps_e(p, IR_CMP, ty, IC_NE, v, ps_k(p, ty, 0));
+      u32 mask = ps_e(p, IR_SUB, ty, 0, ps_k(p, ty, 0),
+                      ty == IR_I64 ? ps_e(p, IR_EXT, IR_I64, MW_32, nz, 0) : nz);
+      r = ps_e(p, IR_AND, ty, 0, c, mask);
+    } else {
+      r = ps_e(p, IR_POPCNT, ty, 0, v, 0);
+      if (ps_str_prefix(nm, "__builtin_parity")) {
+        r = ps_e(p, IR_AND, ty, 0, r, ps_k(p, ty, 1));
+      }
+    }
+    return ty == IR_I64 ? ps_e(p, IR_EXT, IR_I32, MW_64, r, 0) : r;
+  }
+  if (ps_str_is(nm, "__builtin_abs") || ps_str_is(nm, "__builtin_labs") ||
+      ps_str_is(nm, "__builtin_llabs")) {
+    u32 v = ps_val(p, ARG(0));
+    u32 m = ps_e(p, IR_ASHR, rty, 0, v, ps_k(p, rty, rty == IR_I64 ? 63 : 31));
+    return ps_e(p, IR_SUB, rty, 0, ps_e(p, IR_XOR, rty, 0, v, m), m);
+  }
+  if (ps_str_is(nm, "__builtin_object_size") || ps_str_is(nm, "__builtin_dynamic_object_size")) {
+    i64 t = 0;
+    ps_fold_int(p, ARG(1), &t);
+    return ps_k(p, IR_I64, (t & 2) ? 0 : UINT64_MAX);
+  }
+  if (ps_str_is(nm, "__builtin_alloca") || ps_str_is(nm, "__builtin_alloca_with_align")) {
+    return ps_e(p, IR_ALLOCA, IR_I64, 0, ps_val(p, ARG(0)), 0);
+  }
+  if (ps_str_is(nm, "__builtin_frame_address")) {
+    return ps_e(p, IR_FRAME, IR_I64, 0, 0, 0);
+  }
+  if (ps_str_is(nm, "__builtin_return_address")) {
+    return ps_e(p, IR_RETADDR, IR_I64, 0, 0, 0);
+  }
+  if (ps_str_prefix(nm, "__builtin_huge_val") || ps_str_prefix(nm, "__builtin_inf")) {
+    return rty == IR_F32 ? ps_k(p, IR_F32, 0x7F800000u) : ps_k(p, IR_F64, 0x7FF0000000000000ull);
+  }
+  if (ps_str_prefix(nm, "__builtin_nan")) {
+    return rty == IR_F32 ? ps_k(p, IR_F32, 0x7FC00000u) : ps_k(p, IR_F64, 0x7FF8000000000000ull);
+  }
+  if (ps_str_prefix(nm, "__builtin_fabs")) {
+    return ps_e(p, IR_FABS, rty, 0, ps_val(p, ARG(0)), 0);
+  }
+  if (ps_str_is(nm, "__builtin_sqrt") || ps_str_is(nm, "__builtin_sqrtf")) {
+    return ps_e(p, IR_FSQRT, rty, 0, ps_val(p, ARG(0)), 0);
+  }
+  if (ps_str_is(nm, "__builtin_isnan") || ps_str_is(nm, "__builtin_isinf") ||
+      ps_str_is(nm, "__builtin_isfinite") || ps_str_is(nm, "__builtin_isnormal") ||
+      ps_str_is(nm, "__builtin_signbit")) {
+    const Operand *a = ARG(0);
+    u8 ty = ps_irty(p, a->type);
+    if (!ps_is_float_ir(ty)) {
+      ps_unsupported(p, loc, "this classification builtin");
+      return 0;
+    }
+    u32 v = ps_val(p, a);
+    if (ps_str_is(nm, "__builtin_isnan")) {
+      return ps_e(p, IR_FCMP, ty, IC_NE, v, v);
+    }
+    if (ps_str_is(nm, "__builtin_signbit")) {
+      u32 b = ps_fbits(p, v, ty);
+      u8 bt = ty == IR_F64 ? IR_I64 : IR_I32;
+      b = ps_e(p, IR_LSHR, bt, 0, b, ps_k(p, bt, ty == IR_F64 ? 63 : 31));
+      return bt == IR_I64 ? ps_e(p, IR_EXT, IR_I32, MW_64, b, 0) : b;
+    }
+    u32 inf = ty == IR_F32 ? ps_k(p, IR_F32, 0x7F800000u) : ps_k(p, IR_F64, 0x7FF0000000000000ull);
+    u32 ab = ps_e(p, IR_FABS, ty, 0, v, 0);
+    if (ps_str_is(nm, "__builtin_isinf")) {
+      return ps_e(p, IR_FCMP, ty, IC_EQ, ab, inf);
+    }
+    u32 fin = ps_e(p, IR_FCMP, ty, IC_SLT, ab, inf);
+    if (ps_str_is(nm, "__builtin_isfinite")) {
+      return fin;
+    }
+    u32 min = ty == IR_F32 ? ps_k(p, IR_F32, 0x00800000u) : ps_k(p, IR_F64, 0x0010000000000000ull);
+    return ps_e(p, IR_AND, IR_I32, 0, fin, ps_e(p, IR_FCMP, ty, IC_SGE, ab, min));
+  }
+  if (ps_str_prefix(nm, "__builtin_isgreater") || ps_str_prefix(nm, "__builtin_isless") ||
+      ps_str_is(nm, "__builtin_isunordered")) {
+    TypeId ct = type_common(&p->tt, ps_strip(p, ARG(0)->type), ps_strip(p, ARG(1)->type));
+    u8 ty = ps_irty(p, ct);
+    u32 x = ps_cvt(p, ps_val(p, ARG(0)), ARG(0)->type, ct);
+    u32 y = ps_cvt(p, ps_val(p, ARG(1)), ARG(1)->type, ct);
+    if (ps_str_is(nm, "__builtin_isunordered")) {
+      return ps_e(p, IR_OR, IR_I32, 0, ps_e(p, IR_FCMP, ty, IC_NE, x, x),
+                  ps_e(p, IR_FCMP, ty, IC_NE, y, y));
+    }
+    if (ps_str_is(nm, "__builtin_islessgreater")) {
+      return ps_e(p, IR_OR, IR_I32, 0, ps_e(p, IR_FCMP, ty, IC_SLT, x, y),
+                  ps_e(p, IR_FCMP, ty, IC_SGT, x, y));
+    }
+    u8 c = ps_str_is(nm, "__builtin_isgreater")        ? IC_SGT
+           : ps_str_is(nm, "__builtin_isgreaterequal") ? IC_SGE
+           : ps_str_is(nm, "__builtin_isless")         ? IC_SLT
+                                                       : IC_SLE;
+    return ps_e(p, IR_FCMP, ty, c, x, y);
+  }
+  // Overflow checks
+  {
+    const char *s = nm + 10;
+    if (ps_str_prefix(nm, "__builtin_") && n == 3) {
+      char kind = 0;
+      if (ps_str_is(s, "add_overflow") || ps_str_is(s, "sadd_overflow") ||
+          ps_str_is(s, "saddl_overflow") || ps_str_is(s, "saddll_overflow") ||
+          ps_str_is(s, "uadd_overflow") || ps_str_is(s, "uaddl_overflow") ||
+          ps_str_is(s, "uaddll_overflow")) {
+        kind = '+';
+      } else if (ps_str_is(s, "sub_overflow") || ps_str_is(s, "ssub_overflow") ||
+                 ps_str_is(s, "ssubl_overflow") || ps_str_is(s, "ssubll_overflow") ||
+                 ps_str_is(s, "usub_overflow") || ps_str_is(s, "usubl_overflow") ||
+                 ps_str_is(s, "usubll_overflow")) {
+        kind = '-';
+      } else if (ps_str_is(s, "mul_overflow") || ps_str_is(s, "smul_overflow") ||
+                 ps_str_is(s, "smull_overflow") || ps_str_is(s, "smulll_overflow") ||
+                 ps_str_is(s, "umul_overflow") || ps_str_is(s, "umull_overflow") ||
+                 ps_str_is(s, "umulll_overflow")) {
+        kind = '*';
+      }
+      if (kind != 0) {
+        return ps_gen_overflow(p, kind, ARG(0), ARG(1), ARG(2));
+      }
+    }
+  }
+  // Atomics
+  if (ps_str_prefix(nm, "__sync_") || ps_str_prefix(nm, "__atomic_") ||
+      ps_str_prefix(nm, "__c11_atomic_")) {
+    bool c11 = ps_str_prefix(nm, "__c11_atomic_");
+    const char *s = c11 ? nm + 13 : ps_str_prefix(nm, "__sync_") ? nm + 7 : nm + 9;
+    bool sync = ps_str_prefix(nm, "__sync_");
+    if (ps_str_is(s, "synchronize") || ps_str_is(s, "thread_fence")) {
+      ps_e(p, IR_FENCE, IR_VOID, 0, 0, 0);
+      return 0;
+    }
+    if (ps_str_is(s, "is_lock_free") || ps_str_is(s, "always_lock_free")) {
+      return ps_k(p, IR_I32, 1);
+    }
+    if (n == 0) {
+      ps_unsupported(p, loc, "this atomic builtin");
+      return 0;
+    }
+    const Operand *ptr = ARG(0);
+    TypeId e = ps_atomic_elem(p, ptr);
+    u8 ty = ps_irty(p, e);
+    if (ty == IR_VOID || ps_is_float_ir(ty)) {
+      ty = type_size(&p->tt, e) == 8 ? IR_I64 : IR_I32;
+    }
+    u8 lg = ps_lg(type_size(&p->tt, e));
+    u32 addr = ps_val(p, ptr);
+    u8 op;
+    // A value argument, converted to the element type
+#define VAL(i) ps_cvt(p, ps_val(p, ARG(i)), ARG(i)->type, e)
+    if (ps_str_is(s, "init")) {
+      ps_e(p, IR_STORE, IR_VOID, lg, addr, VAL(1));
+      return 0;
+    }
+    if (ps_str_is(s, "load_n") || (c11 && ps_str_is(s, "load"))) {
+      return ps_atomic_result(p, ps_e(p, IR_LOAD, ty, lg | MW_ATOMIC, addr, 0), e);
+    }
+    if (ps_str_is(s, "load")) {
+      TypeId pe = e;
+      u32 v = ps_e(p, IR_LOAD, ty, lg | MW_ATOMIC, addr, 0);
+      ps_e(p, IR_STORE, IR_VOID, ps_lg(type_size(&p->tt, pe)), ps_val(p, ARG(1)), v);
+      return 0;
+    }
+    if (ps_str_is(s, "store_n") || (c11 && ps_str_is(s, "store"))) {
+      ps_e(p, IR_STORE, IR_VOID, lg | MW_ATOMIC, addr, VAL(1));
+      return 0;
+    }
+    if (ps_str_is(s, "store")) {
+      u32 v = ps_e(p, IR_LOAD, ty, lg, ps_val(p, ARG(1)), 0);
+      ps_e(p, IR_STORE, IR_VOID, lg | MW_ATOMIC, addr, v);
+      return 0;
+    }
+    if (ps_str_is(s, "lock_release") || ps_str_is(s, "clear")) {
+      ps_e(p, IR_STORE, IR_VOID, (ps_str_is(s, "clear") ? 0 : lg) | MW_ATOMIC, addr,
+           ps_k(p, ty, 0));
+      return 0;
+    }
+    if (ps_str_is(s, "test_and_set")) {
+      u32 old = ps_e(p, IR_ATOMIC, IR_I32, (u8)(0 | (IA_XCHG << 4)), addr, ps_k(p, IR_I32, 1));
+      return ps_e(p, IR_CMP, IR_I32, IC_NE, old, ps_k(p, IR_I32, 0));
+    }
+    if (ps_str_is(s, "lock_test_and_set") || ps_str_is(s, "exchange_n") ||
+        (c11 && ps_str_is(s, "exchange"))) {
+      return ps_atomic_result(
+          p, ps_e(p, IR_ATOMIC, ty, (u8)(lg | (IA_XCHG << 4)), addr, VAL(1)), e);
+    }
+    if (ps_str_is(s, "exchange")) {
+      u32 v = ps_e(p, IR_LOAD, ty, lg, ps_val(p, ARG(1)), 0);
+      u32 old = ps_e(p, IR_ATOMIC, ty, (u8)(lg | (IA_XCHG << 4)), addr, v);
+      ps_e(p, IR_STORE, IR_VOID, lg, ps_val(p, ARG(2)), old);
+      return 0;
+    }
+    if (ps_str_is(s, "val_compare_and_swap") || ps_str_is(s, "bool_compare_and_swap")) {
+      u32 expect = VAL(1);
+      u32 w[2] = {expect, VAL(2)};
+      ir_use(&p->ir, w[0]);
+      ir_use(&p->ir, w[1]);
+      u32 old = ps_e(p, IR_CAS, ty, lg, addr, ir_extra_add(&p->ir, w, 2));
+      if (ps_str_is(s, "val_compare_and_swap")) {
+        return ps_atomic_result(p, old, e);
+      }
+      return ps_e(p, IR_CMP, ty, IC_EQ, old, expect);
+    }
+    if (ps_str_prefix(s, "compare_exchange")) {
+      // (ptr, expected*, desired or desired*, ...)
+      u32 eptr = ps_val(p, ARG(1));
+      u32 expect = ps_e(p, IR_LOAD, ty, lg, eptr, 0);
+      bool by_ptr = !c11 && !ps_str_is(s, "compare_exchange_n");
+      u32 desired = by_ptr ? ps_e(p, IR_LOAD, ty, lg, ps_val(p, ARG(2)), 0) : VAL(2);
+      u32 w[2] = {expect, desired};
+      ir_use(&p->ir, expect);
+      ir_use(&p->ir, desired);
+      u32 old = ps_e(p, IR_CAS, ty, lg, addr, ir_extra_add(&p->ir, w, 2));
+      u32 ok = ps_e(p, IR_CMP, ty, IC_EQ, old, expect);
+      ps_e(p, IR_STORE, IR_VOID, lg, eptr, old);
+      return ok;
+    }
+    // fetch_OP, OP_fetch, fetch_and_OP, OP_and_fetch
+    bool fetch_first = ps_str_prefix(s, "fetch_");
+    char word[16] = {0};
+    const char *w0 = fetch_first ? s + (sync ? 10 : 6) : s;
+    u32 wl = 0;
+    while (w0[wl] != 0 && w0[wl] != '_' && wl < 15) {
+      word[wl] = w0[wl];
+      wl++;
+    }
+    if (ps_atomic_op(word, &op)) {
+      u32 v = VAL(1);
+      if (c11 && type_is_pointer(&p->tt, e) && (op == IA_ADD || op == IA_SUB)) {
+        u32 sz = ps_elem_size(p, e);
+        v = ps_e(p, IR_MUL, IR_I64, 0, ps_cvt(p, ps_val(p, ARG(1)), ARG(1)->type, T_LONG),
+                 ps_k(p, IR_I64, sz));
+      }
+      u32 old = ps_e(p, IR_ATOMIC, ty, (u8)(lg | (op << 4)), addr, v);
+      old = ps_atomic_result(p, old, e);
+      if (fetch_first) {
+        return old;
+      }
+      return ps_atomic_result(p, ps_atomic_apply(p, op, ty, old, v), e);
+    }
+#undef VAL
+    ps_unsupported(p, loc, "this atomic builtin");
+    return 0;
+  }
+  // ARM CRC32
+  if (ps_str_prefix(nm, "__builtin_arm_crc32")) {
+    const char *s = nm + 19;
+    bool c = *s == 'c';
+    if (c) {
+      s++;
+    }
+    u8 lg = *s == 'b' ? 0 : *s == 'h' ? 1 : *s == 'w' ? 2 : 3;
+    u32 crc = ps_val(p, ARG(0));
+    u32 data = ps_val(p, ARG(1));
+    return ps_e(p, IR_CRC32, IR_I32, (u8)(lg | (c ? 4 : 0)), crc, data);
+  }
+  // A library function under a builtin's name
+  if (ps_str_prefix(nm, "__builtin_") && builtin != UINT32_MAX && PS_BUILTINS[builtin - 1].sig &&
+      !ps_str_prefix(nm, "__builtin_neon") && !ps_str_prefix(nm, "__builtin_arm")) {
+    u32 at = (u32)p->call_args.len;
+    for (u32 i = 0; i < n; i++) {
+      BufAppend(&p->call_args, ARG(i), sizeof(Operand));
+    }
+    const Operand *as = (const Operand *)(void *)(p->call_args.data + at);
+    u32 callee = ps_e(p, IR_SYM, IR_I64, 0, ps_extern_sym(p, nm + 10), 0);
+    u32 r = ps_gen_call(p, callee, ft, as, n);
+    p->call_args.len = at;
+    return r;
+  }
+#undef ARG
+#undef PRE
+  char what[160];
+  snprintf(what, sizeof(what), "the builtin '%s'", nm);
+  ps_unsupported(p, loc, what);
+  return 0;
+}
+
+// va_arg(ap, t): Apple's arm64 passes variadic arguments on the stack, each
+// in 8-byte slots, an aggregate over 16 bytes by its address
+static u32 ps_gen_va_arg(Parser *p, const Operand *ap, TypeId t) {
+  TypeId st = ps_strip(p, t);
+  u64 size = type_is_complete(&p->tt, st) ? type_size(&p->tt, st) : 8;
+  u32 cur = ps_load(p, ps_addr(p, ap), ap->type);
+  u32 addr = cur;
+  u64 step = (size + 7) / 8 * 8;
+  if (ps_is_mem(p, st) && size > 16) {
+    addr = ps_e(p, IR_LOAD, IR_I64, MW_64, cur, 0);
+    step = 8;
+  }
+  Operand lv = *ap;
+  ps_store(p, &lv, ps_add_off(p, cur, (i64)step));
+  if (ps_is_mem(p, st)) {
+    return addr;
+  }
+  return ps_load(p, addr, st);
+}
+
+// --------------------------------------
 // Primary expressions
 
 static void ps_unary(Parser *p, Operand *op);
@@ -5327,8 +7417,17 @@ static void ps_string(Parser *p, Operand *op) {
   op->type = type_array(&p->tt, elem, ls.units ? ls.units : 1, 0);
   op->kind = OK_LVAL;
   op->flags = OF_ADDR_KNOWN | OF_STRING;
-  op->sym = PS_SYM_STRING;
+  op->sym = PS_SYM_ANON;
   op->loc = loc;
+  if (p->obj != NULL) {
+    u64 size = type_size(&p->tt, op->type);
+    if (p->strings.len < size) {
+      u64 old = p->strings.len;
+      BufExtend(&p->strings, size - old);
+      memset(p->strings.data + old, 0, size - old);
+    }
+    op->sym |= ps_const_data(p, p->strings.data, size, type_align(&p->tt, elem), "l_.str");
+  }
 }
 
 static void ps_identifier(Parser *p, Operand *op) {
@@ -5448,6 +7547,8 @@ static void ps_identifier(Parser *p, Operand *op) {
                               x->storage == SC_EXTERN)) {
       op->flags = OF_ADDR_KNOWN;
       op->sym = d;
+    } else if (p->emit && x->spare != 0) {
+      op->val = ps_slot_addr(p, x->spare - 1);
     }
     if (x->storage == SC_REGISTER) {
       op->flags |= OF_REGISTER;
@@ -5468,11 +7569,18 @@ static void ps_generic(Parser *p, Operand *op) {
     return;
   }
   Operand ctl;
+  bool saved = p->emit;
+  p->emit = false;
   ps_assign(p, &ctl);
   bool bad = ctl.kind == OK_ERROR;
   if (!bad) {
     ps_rvalue(p, &ctl);
   }
+  p->emit = saved;
+  // Only the chosen association is evaluated. Whether that is the default
+  // is known only at the end, so its code goes in a block of its own,
+  // jumped over, and jumped to at the end if it is chosen
+  u32 def_block = 0, join = 0;
   TypeId ct = TY_UNQUAL(ctl.type);
   Operand chosen, def;
   bool have = false, have_def = false;
@@ -5489,7 +7597,30 @@ static void ps_generic(Parser *p, Operand *op) {
     }
     ps_expect(p, TOK_COLON);
     Operand e;
-    ps_assign(p, &e);
+    bool match = !is_def && !bad && !have && type_compatible(&p->tt, TY_UNQUAL(t), ct);
+    if (is_def && saved && !have_def) {
+      u32 after = ps_block(p);
+      def_block = ps_block(p);
+      join = ps_block(p);
+      ps_jump(p, after);
+      ps_place(p, def_block);
+      p->emit = true;
+      ps_assign(p, &e);
+      if (e.kind != OK_ERROR) {
+        ps_rvalue(p, &e);
+        if (e.kind == OK_CONST || e.kind == OK_ADDR) {
+          e.val = ps_val(p, &e);
+          e.kind = OK_RVAL;
+          e.flags &= (u16)~(OF_ICE | OF_NPC);
+        }
+      }
+      ps_jump(p, join);
+      ps_place(p, after);
+    } else {
+      p->emit = saved && match;
+      ps_assign(p, &e);
+    }
+    p->emit = saved;
     if (is_def) {
       if (have_def) {
         ps_error(p, tloc, "duplicate default generic association");
@@ -5502,6 +7633,12 @@ static void ps_generic(Parser *p, Operand *op) {
     }
   }
   ps_expect(p, TOK_RPAREN);
+  if (join != 0 || def_block != 0) {
+    if (!have) {
+      ps_jump(p, def_block);
+    }
+    ps_place(p, join);
+  }
   if (bad) {
     ps_op_error(op, loc);
   } else if (have) {
@@ -5661,10 +7798,15 @@ static void ps_primary(Parser *p, Operand *op) {
       ps_expect(p, TOK_COMMA);
       TypeId t = ps_type_name(p);
       ps_expect(p, TOK_RPAREN);
+      u32 val = 0;
+      if (p->emit && ap.kind == OK_LVAL) {
+        val = ps_gen_va_arg(p, &ap, t);
+      }
       memset(op, 0, sizeof(*op));
       op->type = t;
       op->kind = OK_RVAL;
       op->loc = loc;
+      op->val = val;
       return;
     }
     case ID___BUILTIN_TYPES_COMPATIBLE_P: {
@@ -5682,20 +7824,30 @@ static void ps_primary(Parser *p, Operand *op) {
       ps_expect(p, TOK_LPAREN);
       Operand c, a, b;
       u32 cloc = p->tok.loc;
+      bool saved = p->emit;
+      p->emit = false;
       ps_assign(p, &c);
+      p->emit = saved;
+      i64 v = 0;
+      bool cok = c.kind != OK_ERROR;
+      if (cok) {
+        ps_rvalue(p, &c);
+        if (!ps_fold_int(p, &c, &v)) {
+          ps_error(p, cloc, "'__builtin_choose_expr' requires a constant expression");
+        }
+      }
+      // Only the chosen operand is evaluated
       ps_expect(p, TOK_COMMA);
+      p->emit = saved && v != 0;
       ps_assign(p, &a);
       ps_expect(p, TOK_COMMA);
+      p->emit = saved && v == 0;
       ps_assign(p, &b);
+      p->emit = saved;
       ps_expect(p, TOK_RPAREN);
-      i64 v = 0;
-      if (c.kind == OK_ERROR) {
+      if (!cok) {
         ps_op_error(op, loc);
         return;
-      }
-      ps_rvalue(p, &c);
-      if (!ps_fold_int(p, &c, &v)) {
-        ps_error(p, cloc, "'__builtin_choose_expr' requires a constant expression");
       }
       *op = v ? a : b;
       return;
@@ -5708,6 +7860,9 @@ static void ps_primary(Parser *p, Operand *op) {
       ps_expect(p, TOK_COMMA);
       TypeId t = ps_type_name(p);
       ps_expect(p, TOK_RPAREN);
+      if (p->emit) {
+        ps_unsupported(p, loc, "vector conversions");
+      }
       memset(op, 0, sizeof(*op));
       op->type = t;
       op->kind = OK_RVAL;
@@ -5722,10 +7877,21 @@ static void ps_primary(Parser *p, Operand *op) {
       Operand a;
       ps_assign(p, &a);
       ps_expect(p, TOK_RPAREN);
+      u32 val = 0;
+      if (p->emit && a.kind != OK_ERROR) {
+        // Through memory: stored as its own type, loaded as t
+        ps_rvalue(p, &a);
+        u32 tmp = ps_temp(p, ps_is_mem(p, a.type) || type_size(&p->tt, a.type) >
+                                 type_size(&p->tt, t) ? a.type : t);
+        Operand lv = {.type = a.type, .kind = OK_LVAL, .val = tmp};
+        ps_store(p, &lv, ps_val(p, &a));
+        val = ps_load(p, tmp, t);
+      }
       memset(op, 0, sizeof(*op));
       op->type = t;
       op->kind = OK_RVAL;
       op->loc = loc;
+      op->val = val;
       return;
     }
     case ID___BUILTIN_AVAILABLE: {
@@ -5734,6 +7900,7 @@ static void ps_primary(Parser *p, Operand *op) {
       ps_skip_until(p, SKIP_RPAREN, true);
       ps_op_rval(op, T_INT);
       op->loc = loc;
+      op->val = p->emit ? ps_k(p, IR_I32, 1) : 0;
       return;
     }
     case ID___FUNC__:
@@ -5741,15 +7908,23 @@ static void ps_primary(Parser *p, Operand *op) {
     case ID___PRETTY_FUNCTION__: {
       ps_advance(p);
       u32 len = 1;
+      const u8 *fname = (const u8 *)"";
       if (p->in_fn && p->fn_decl != 0) {
-        len = StrLen(ident_name(p->idents, ps_decl(p, p->fn_decl)->name)) + 1;
+        fname = ident_name(p->idents, ps_decl(p, p->fn_decl)->name);
+        len = StrLen(fname) + 1;
       }
       memset(op, 0, sizeof(*op));
       op->type = type_array(&p->tt, T_CHAR | TQ_CONST, len, 0);
       op->kind = OK_LVAL;
       op->flags = OF_ADDR_KNOWN;
-      op->sym = PS_SYM_STRING;
+      op->sym = PS_SYM_ANON;
       op->loc = loc;
+      if (p->obj != NULL) {
+        BufReset(&p->scratch);
+        BufAppend(&p->scratch, fname, len - 1);
+        BufAppend(&p->scratch, "", 1);
+        op->sym |= ps_const_data(p, p->scratch.data, len, 1, "l___func__");
+      }
       return;
     }
     case ID_TRUE:
@@ -5780,6 +7955,7 @@ static void ps_primary(Parser *p, Operand *op) {
 // Postfix expressions
 
 static void ps_check_incdec(Parser *p, Operand *op, bool inc, u32 loc);
+static void ps_incdec(Parser *p, Operand *op, bool inc, u32 loc, bool post);
 
 static bool ps_is_scalar_op(Parser *p, const Operand *op) {
   return (op->flags & OF_ANY) || type_is_scalar(&p->tt, op->type);
@@ -5874,16 +8050,43 @@ static bool ps_member(Parser *p, Operand *op, bool arrow, u32 op_loc) {
   }
   bool lval = via_ptr || op->kind == OK_LVAL;
   u16 keep = op->flags & (OF_ANY | OF_RUNTIME);
+  // The member's address, or the unit a bit-field is reached through
+  u32 back = 0;
+  u8 unit = 0, bit = 0;
+  if (f->flags & FF_BITFIELD) {
+    ps_bit_unit(p, base, off, f, &back, &unit, &bit);
+  }
+  u32 addr = 0;
+  if (p->emit && !known) {
+    u32 b0 = via_ptr ? ps_val(p, op) : op->val;
+    addr = ps_add_off(p, b0, (i64)off - back);
+  }
   op->type = type_qualify(&p->tt, f->type, quals);
   op->kind = lval ? OK_LVAL : OK_RVAL;
   op->flags = keep;
+  op->val = addr;
   if (known) {
     op->flags |= OF_ADDR_KNOWN;
-    op->v.i += off;
+    op->v.i += off - back;
   }
   if (f->flags & FF_BITFIELD) {
     op->flags |= OF_BITFIELD;
     op->bit_width = f->bit_width;
+    op->bit_off = bit;
+    op->bit_unit = unit;
+    if (unit > 8 || (unit == 8 && bit + f->bit_width > 64)) {
+      ps_unsupported(p, nloc, "this bit-field");
+    }
+  }
+  if (!lval && p->emit) {
+    // A member of a struct that is a value: read it from the struct's memory
+    Operand m = *op;
+    m.kind = OK_LVAL;
+    if (m.flags & OF_BITFIELD) {
+      op->val = ps_load_bits(p, addr, &m);
+    } else {
+      op->val = ps_load(p, addr, m.type);
+    }
   }
   if (!lval) {
     op->flags |= OF_RUNTIME;
@@ -5933,7 +8136,9 @@ static void ps_call(Parser *p, Operand *op) {
   if (builtin != 0 && builtin != UINT32_MAX && PS_BUILTINS[builtin - 1].kind == BI_VA_START) {
     generic = true;
   }
-  Operand args[16];
+  // The arguments, kept in call_args as pairs: before lvalue conversion,
+  // which some builtins need, and after
+  u64 args_start = p->call_args.len;
   u32 n = 0;
   u32 extra_loc = 0;
   bool any_error = false;
@@ -5942,6 +8147,7 @@ static void ps_call(Parser *p, Operand *op) {
       Operand a;
       u32 aloc = p->tok.loc;
       ps_assign(p, &a);
+      Operand pre = a;
       if (a.kind == OK_ERROR) {
         any_error = true;
         if (!ps_is(p, TOK_COMMA) && !ps_is(p, TOK_RPAREN)) {
@@ -5949,6 +8155,7 @@ static void ps_call(Parser *p, Operand *op) {
           ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI, false);
           ps_accept(p, TOK_RPAREN);
           ps_op_error(op, op->loc);
+          p->call_args.len = args_start;
           return;
         }
       } else {
@@ -5960,14 +8167,18 @@ static void ps_call(Parser *p, Operand *op) {
           extra_loc = aloc;
         }
       }
-      if (n < 16) {
-        args[n] = a;
-      }
+      BufAppend(&p->call_args, &pre, sizeof(pre));
+      BufAppend(&p->call_args, &a, sizeof(a));
       n++;
       if (!ps_accept(p, TOK_COMMA)) {
         break;
       }
     }
+  }
+  const Operand *pairs = (const Operand *)(void *)(p->call_args.data + args_start);
+  Operand args[16];
+  for (u32 i = 0; i < n && i < 16; i++) {
+    args[i] = pairs[2 * i + 1];
   }
   u32 rp = p->tok.loc;
   if (!ps_accept(p, TOK_RPAREN)) {
@@ -5976,10 +8187,12 @@ static void ps_call(Parser *p, Operand *op) {
     ps_skip_until(p, SKIP_RPAREN | SKIP_SEMI | SKIP_RBRACE, false);
     ps_accept(p, TOK_RPAREN);
     ps_op_error(op, op->loc);
+    p->call_args.len = args_start;
     return;
   }
   if (bad || any_error) {
     ps_op_error(op, op->loc);
+    p->call_args.len = args_start;
     return;
   }
   if (!generic && proto) {
@@ -5992,20 +8205,39 @@ static void ps_call(Parser *p, Operand *op) {
     }
   }
   u32 loc = op->loc;
+  u32 val = 0;
+  if (p->emit && fr != NULL) {
+    if (builtin != 0) {
+      val = ps_gen_builtin(p, &fn, builtin, pairs, n, lp);
+    } else {
+      // The arguments again, in a buffer the call's own does not overwrite
+      u64 at = p->call_args.len;
+      for (u32 i = 0; i < n; i++) {
+        BufAppend(&p->call_args, &pairs[2 * i + 1], sizeof(Operand));
+      }
+      const Operand *as = (const Operand *)(void *)(p->call_args.data + at);
+      val = ps_gen_call(p, ps_val(p, &fn), ft, as, n);
+    }
+  }
+  p->call_args.len = args_start;
   memset(op, 0, sizeof(*op));
   op->loc = loc;
   op->kind = OK_RVAL;
   op->flags = OF_RUNTIME;
+  op->val = val;
   if (fr == NULL) {
     op->type = T_INT;
     op->flags |= OF_ANY;
+    if (p->emit) {
+      ps_unsupported(p, loc, "this call");
+    }
     return;
   }
   op->type = TY_UNQUAL(fr->base);
   if (builtin != 0) {
     // Builtin calls fold in Clang where it matters: initializers of
-    // statics and constant expressions
-    op->flags = OF_ANY;
+    // statics and constant expressions. Code being made needs the type.
+    op->flags = p->emit ? OF_RUNTIME : OF_ANY;
     if (builtin == UINT32_MAX) {
       const Decl *d = ps_decl(p, fn.decl);
       const u8 *nm = ident_name(p->idents, d->name);
@@ -6014,7 +8246,7 @@ static void ps_call(Parser *p, Operand *op) {
       // Always a constant: whether the argument folds
       bool c = n > 0 && (args[0].kind == OK_CONST ||
                          (args[0].kind == OK_ADDR &&
-                          (args[0].sym == 0 || args[0].sym == PS_SYM_STRING)));
+                          (args[0].sym == 0 || (args[0].sym & PS_SYM_ANON))));
       ps_op_int(op, T_INT, c, true, loc);
     } else if (PS_BUILTINS[builtin - 1].sig != NULL) {
       const char *nm = PS_BUILTINS[builtin - 1].name;
@@ -6119,7 +8351,12 @@ static void ps_postfix_ops(Parser *p, Operand *op) {
       i64 off = known ? ptr->v.i + ix->v.i * (i64)type_size(&p->tt, elem) : 0;
       u32 sym = ptr->sym;
       u16 rt = (ptr->flags | ix->flags) & OF_RUNTIME;
+      u32 addr = 0;
+      if (p->emit && !known) {
+        addr = ps_gen_binary(p, TOK_PLUS, ptr, ix, ptr->type, loc);
+      }
       memset(op, 0, sizeof(*op));
+      op->val = addr;
       op->type = elem;
       op->kind = OK_LVAL;
       op->loc = start;
@@ -6145,7 +8382,7 @@ static void ps_postfix_ops(Parser *p, Operand *op) {
       if (op->kind == OK_ERROR) {
         continue;
       }
-      ps_check_incdec(p, op, inc, loc);
+      ps_incdec(p, op, inc, loc, true);
       continue;
     }
     default:
@@ -6265,6 +8502,47 @@ static void ps_check_incdec(Parser *p, Operand *op, bool inc, u32 loc) {
   op->flags |= OF_RUNTIME;
 }
 
+// ++ and --, before the operand or after it
+static void ps_incdec(Parser *p, Operand *op, bool inc, u32 loc, bool post) {
+  Operand lv = *op;
+  ps_check_incdec(p, op, inc, loc);
+  if (!p->emit || op->kind != OK_RVAL || lv.kind != OK_LVAL) {
+    return;
+  }
+  TypeId t = ps_strip(p, lv.type);
+  u8 ty = ps_irty(p, t);
+  if (type_kind(&p->tt, TY_UNQUAL(lv.type)) == TY_ATOMIC && !ps_is_float_ir(ty)) {
+    // An atomic read-modify-write
+    u32 addr = ps_addr(p, &lv);
+    u64 step = type_is_pointer(&p->tt, t) ? ps_elem_size(p, t) : 1;
+    u32 one = ps_k(p, ty, step);
+    u32 old = ps_e(p, IR_ATOMIC, ty, (u8)(ps_lg(type_size(&p->tt, t)) | ((inc ? IA_ADD : IA_SUB) << 4)), addr, one);
+    op->val = post ? old : ps_e(p, inc ? IR_ADD : IR_SUB, ty, 0, old, ps_k(p, ty, step));
+    return;
+  }
+  Operand cur = lv;
+  if (lv.flags & OF_ADDR_KNOWN) {
+    // One address for the load and the store
+    cur.flags &= (u16)~OF_ADDR_KNOWN;
+    cur.val = ps_addr(p, &lv);
+  }
+  u32 old = cur.flags & OF_BITFIELD ? ps_load_bits(p, cur.val, &cur) : ps_load(p, cur.val, cur.type);
+  u32 nv;
+  if (ps_is_float_ir(ty)) {
+    u32 one = ty == IR_F64 ? ps_k_f64(p, 1.0) : ps_k(p, IR_F32, 0x3F800000u);
+    nv = ps_e(p, inc ? IR_FADD : IR_FSUB, ty, 0, old, one);
+  } else {
+    u64 step = type_is_pointer(&p->tt, t) ? ps_elem_size(p, t) : 1;
+    TypeId pt = type_is_pointer(&p->tt, t) ? t : type_promote(&p->tt, t);
+    u8 pty = ps_irty(p, pt);
+    u32 x = ps_cvt(p, old, t, pt);
+    nv = ps_e(p, inc ? IR_ADD : IR_SUB, pty, 0, x, ps_k(p, pty, step));
+    nv = ps_cvt(p, nv, pt, t);
+  }
+  u32 stored = ps_store(p, &cur, nv);
+  op->val = post ? old : stored;
+}
+
 // --------------------------------------
 // Unary expressions
 
@@ -6314,8 +8592,24 @@ static bool ps_next_starts_type_name(Parser *p) {
   return r;
 }
 
-// sizeof, _Alignof and __alignof__
+static void ps_sizeof_inner(Parser *p, Operand *op, bool align);
+
+// sizeof, _Alignof and __alignof__: their operand is not evaluated
 static void ps_sizeof(Parser *p, Operand *op, bool align) {
+  bool saved = p->emit;
+  p->emit = false;
+  ps_sizeof_inner(p, op, align);
+  p->emit = saved;
+  if (op->kind == OK_RVAL && saved) {
+    if (op->flags & OF_ANY) {
+      op->val = ps_k(p, IR_I64, op->v.u);
+    } else {
+      ps_unsupported(p, op->loc, "sizeof of a variable-length array");
+    }
+  }
+}
+
+static void ps_sizeof_inner(Parser *p, Operand *op, bool align) {
   u32 loc = p->tok.loc;
   const char *what = align ? (p->tok.aux == ID__ALIGNOF ? "_Alignof" : "__alignof") : "sizeof";
   ps_advance(p);
@@ -6411,7 +8705,7 @@ static void ps_unary(Parser *p, Operand *op) {
     bool inc = p->tok.kind == TOK_INC;
     ps_advance(p);
     ps_unary(p, op);
-    ps_check_incdec(p, op, inc, loc);
+    ps_incdec(p, op, inc, loc, false);
     op->loc = loc;
     return;
   }
@@ -6497,12 +8791,38 @@ static void ps_unary(Parser *p, Operand *op) {
       return;
     }
     if (op->flags & OF_ANY) {
+      u32 v = 0;
+      if (p->emit) {
+        ps_rvalue(p, op);
+        u8 ty = ps_irty(p, op->type);
+        if (k == TOK_BANG) {
+          v = ps_e(p, IR_XOR, IR_I32, 0, ps_truth_val(p, op), ps_k(p, IR_I32, 1));
+        } else if (ty == IR_VOID) {
+          v = 0;
+        } else {
+          TypeId pt = ps_is_float_ir(ty) ? op->type : type_promote(&p->tt, op->type);
+          v = ps_cvt(p, ps_val(p, op), op->type, pt);
+          ty = ps_irty(p, pt);
+          if (k == TOK_MINUS) {
+            v = ps_e(p, ps_is_float_ir(ty) ? IR_FNEG : IR_NEG, ty, 0, v, 0);
+          } else if (k == TOK_TILDE) {
+            v = ps_e(p, IR_NOT, ty, 0, v, 0);
+          }
+          ps_op_rval(op, pt);
+          op->flags |= OF_ANY;
+          op->loc = loc;
+          op->val = v;
+          return;
+        }
+      }
       ps_op_rval(op, T_INT);
       op->flags |= OF_ANY;
       op->loc = loc;
+      op->val = v;
       return;
     }
     ps_rvalue(p, op);
+    Operand src = *op;
     TypeId t = op->type;
     bool ok;
     if (k == TOK_BANG) {
@@ -6529,6 +8849,10 @@ static void ps_unary(Parser *p, Operand *op) {
         ps_op_int(op, T_INT, op->v.i == 0, false, loc);
       } else {
         ps_op_rval(op, T_INT);
+        if (p->emit) {
+          u32 tv = ps_truth_val(p, &src);
+          op->val = ps_e(p, IR_XOR, IR_I32, 0, tv, ps_k(p, IR_I32, 1));
+        }
       }
       op->loc = loc;
       return;
@@ -6551,6 +8875,18 @@ static void ps_unary(Parser *p, Operand *op) {
       }
     } else if (op->kind != OK_RVAL) {
       ps_op_rval(op, t);
+    }
+    if (p->emit && op->kind == OK_RVAL) {
+      u8 ty = ps_irty(p, op->type);
+      u32 v = ps_cvt(p, ps_val(p, &src), src.type, op->type);
+      if (ty == IR_VOID) {
+        ps_unsupported(p, loc, "complex and vector arithmetic");
+      } else if (k == TOK_MINUS) {
+        v = ps_e(p, ps_is_float_ir(ty) ? IR_FNEG : IR_NEG, ty, 0, v, 0);
+      } else if (k == TOK_TILDE) {
+        v = ps_e(p, IR_NOT, ty, 0, v, 0);
+      }
+      op->val = v;
     }
     op->loc = loc;
     return;
@@ -6581,6 +8917,11 @@ static void ps_unary(Parser *p, Operand *op) {
     }
     bool saved_block = p->in_block;
     bool saved_in = p->in_fn;
+    bool saved_emit = p->emit, saved_gen = p->gen_fn;
+    if (p->emit) {
+      ps_unsupported(p, loc, "blocks");
+    }
+    p->emit = p->gen_fn = false;
     u32 saved_loops = p->loops, saved_breaks = p->breaks;
     u64 saved_switches = p->switches.len;
     p->in_block = true;
@@ -6602,6 +8943,8 @@ static void ps_unary(Parser *p, Operand *op) {
     ps_scope_pop(p);
     p->in_block = saved_block;
     p->in_fn = saved_in;
+    p->emit = saved_emit;
+    p->gen_fn = saved_gen;
     p->loops = saved_loops;
     p->breaks = saved_breaks;
     p->switches.len = saved_switches;
@@ -6638,7 +8981,7 @@ static void ps_unary(Parser *p, Operand *op) {
     memset(op, 0, sizeof(*op));
     op->type = type_pointer(&p->tt, T_VOID);
     op->kind = OK_ADDR;
-    op->sym = PS_SYM_STRING;
+    op->sym = PS_SYM_ANON | ps_label_sym(p, name);
     op->loc = loc;
     return;
   }
@@ -6710,16 +9053,34 @@ static void ps_compound_literal(Parser *p, Operand *op, TypeId t, u32 loc) {
     ps_op_error(op, loc);
     return;
   }
+  u32 sym = 0, slot = 0;
+  PsInit saved = {0};
+  if (is_static) {
+    sym = p->obj != NULL ? obj_sym_anon(p->obj, "l_.compoundliteral") : 0;
+    saved = ps_static_begin(p);
+  } else {
+    if (p->emit) {
+      slot = ir_slot(&p->ir, type_is_complete(&p->tt, t) ? type_size(&p->tt, t) : 1,
+                     type_align(&p->tt, t));
+    }
+    saved = ps_auto_begin(p, slot, t);
+  }
   ps_init_braced(p, &t, is_static);
+  if (is_static) {
+    ps_static_end(p, saved, sym, t);
+  } else {
+    ps_auto_end(p, saved, t);
+  }
   memset(op, 0, sizeof(*op));
   op->type = t;
   op->kind = OK_LVAL;
   op->loc = loc;
   if (is_static) {
     op->flags = OF_ADDR_KNOWN;
-    op->sym = PS_SYM_STRING;
+    op->sym = PS_SYM_ANON | sym;
   } else {
     op->flags = OF_RUNTIME;
+    op->val = ps_slot_addr(p, slot);
   }
 }
 
@@ -6756,9 +9117,14 @@ static void ps_cast(Parser *p, Operand *op) {
   char b[200];
   TypeId to = TY_UNQUAL(t);
   if (op->flags & OF_ANY) {
+    ps_rvalue(p, op);
+    Operand src = *op;
     ps_op_rval(op, to);
     op->flags |= OF_ANY;
     op->loc = loc;
+    if (p->emit) {
+      op->val = ps_cvt(p, ps_val(p, &src), src.type, to);
+    }
     return;
   }
   if (type_is_void(to)) {
@@ -6782,14 +9148,24 @@ static void ps_cast(Parser *p, Operand *op) {
       ps_op_error(op, loc);
       return;
     }
+    if (p->emit && !type_compatible(&p->tt, to, TY_UNQUAL(op->type))) {
+      u32 tmp = ps_temp(p, to);
+      Operand lv = {.type = op->type, .kind = OK_LVAL, .val = tmp};
+      ps_store(p, &lv, ps_val(p, op));
+      op->val = tmp;
+    }
     ps_op_rval(op, to);
     op->loc = loc;
     return;
   }
   ps_rvalue(p, op);
+  Operand src = *op;
   TypeId from = TY_UNQUAL(op->type);
   bool to_scalar = type_is_scalar(&p->tt, to);
   bool vec = type_kind(&p->tt, to) == TY_VECTOR || type_kind(&p->tt, from) == TY_VECTOR;
+  if (vec && p->emit) {
+    ps_unsupported(p, loc, "vector casts");
+  }
   if (vec) {
     if (type_kind(&p->tt, to) == TY_VECTOR && type_kind(&p->tt, from) == TY_VECTOR &&
         type_size(&p->tt, to) != type_size(&p->tt, from)) {
@@ -6875,6 +9251,9 @@ static void ps_cast(Parser *p, Operand *op) {
     op->type = to;
   } else {
     ps_op_rval(op, to);
+  }
+  if (p->emit && op->kind == OK_RVAL) {
+    op->val = ps_cvt(p, ps_val(p, &src), src.type, to);
   }
   op->loc = loc;
 }
@@ -7060,7 +9439,7 @@ static i64 ps_compare(Parser *p, u8 k, TypeId t, const Operand *a, const Operand
 }
 
 // Applies a binary operator to a and b, both rvalues; the result in a
-static void ps_apply_binary(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc) {
+static void ps_apply_binary_check(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc) {
   char t1[200];
   u32 loc = a->loc;
   if (a->kind == OK_ERROR || b->kind == OK_ERROR) {
@@ -7147,8 +9526,8 @@ static void ps_apply_binary(Parser *p, u8 k, Operand *a, Operand *b, u32 oploc) 
           return;
         }
         if ((k == TOK_EQ || k == TOK_NE) &&
-            ((a->kind == OK_ADDR && a->sym != 0 && a->sym != PS_SYM_STRING && ps_is_npc(p, b)) ||
-             (b->kind == OK_ADDR && b->sym != 0 && b->sym != PS_SYM_STRING && ps_is_npc(p, a)))) {
+            ((a->kind == OK_ADDR && a->sym != 0 && !(a->sym & PS_SYM_ANON) && ps_is_npc(p, b)) ||
+             (b->kind == OK_ADDR && b->sym != 0 && !(b->sym & PS_SYM_ANON) && ps_is_npc(p, a)))) {
           ps_op_int(a, T_INT, k == TOK_NE, false, loc);
           return;
         }
@@ -7329,6 +9708,39 @@ static void ps_binary(Parser *p, Operand *op, int min_prec) {
     }
     u32 oploc = p->tok.loc;
     ps_advance(p);
+    if (k == TOK_ANDAND || k == TOK_OROR) {
+      // The right operand runs only when the left does not decide
+      if (op->kind != OK_ERROR) {
+        ps_rvalue(p, op);
+      }
+      u32 slot = 0, rhs_block = ps_block(p), end = ps_block(p);
+      if (p->emit) {
+        slot = ir_slot(&p->ir, 4, 4);
+        u32 t = ps_truth_val(p, op);
+        ps_e(p, IR_STORE, IR_VOID, MW_32, ps_slot_addr(p, slot), t);
+        if (k == TOK_ANDAND) {
+          ir_cbr(&p->ir, t, rhs_block, end);
+        } else {
+          ir_cbr(&p->ir, t, end, rhs_block);
+        }
+        ps_place(p, rhs_block);
+      }
+      Operand rhs;
+      ps_binary(p, &rhs, prec + 1);
+      if (rhs.kind != OK_ERROR) {
+        ps_rvalue(p, &rhs);
+      }
+      if (p->emit) {
+        u32 t = rhs.kind != OK_ERROR ? ps_truth_val(p, &rhs) : ps_k(p, IR_I32, 0);
+        ps_e(p, IR_STORE, IR_VOID, MW_32, ps_slot_addr(p, slot), t);
+        ps_place(p, end);
+      }
+      ps_apply_binary(p, k, op, &rhs, oploc);
+      if (p->emit && op->kind == OK_RVAL) {
+        op->val = ps_e(p, IR_LOAD, IR_I32, MW_32, ps_slot_addr(p, slot), 0);
+      }
+      continue;
+    }
     Operand rhs;
     ps_binary(p, &rhs, prec + 1);
     if (op->kind != OK_ERROR) {
@@ -7343,6 +9755,42 @@ static void ps_binary(Parser *p, Operand *op, int min_prec) {
 
 // --------------------------------------
 // Conditional, assignment and comma expressions
+
+// Converts both arms of ?: to the result's type and joins them; the second
+// arm's block is open, the first's value in slot_a
+static void ps_cond_join(Parser *p, Operand *op, const Operand *a, const Operand *b,
+                         u32 slot_a, u32 slot_r, u32 conv_a, u32 join) {
+  if (!p->emit) {
+    return;
+  }
+  TypeId rt = ps_strip(p, op->type);
+  u8 ty = ps_irty(p, rt);
+  bool has = ty != IR_VOID || ps_is_mem(p, rt);
+  u8 fl = ps_is_float_ir(ty) ? ps_lg(ty == IR_F32 ? 4 : 8) : MW_64;
+  if (has) {
+    u32 v = ps_cvt(p, ps_val(p, b), b->type, rt);
+    ps_e(p, IR_STORE, IR_VOID, fl, ps_slot_addr(p, slot_r), v);
+  }
+  ir_br(&p->ir, join);
+  ps_place(p, conv_a);
+  if (has) {
+    Operand x = *a;
+    if (x.kind == OK_RVAL) {
+      u8 aty = ps_irty(p, x.type);
+      u8 afl = ps_is_float_ir(aty) ? ps_lg(aty == IR_F32 ? 4 : 8) : MW_64;
+      x.val = ps_e(p, IR_LOAD, ps_is_mem(p, x.type) ? IR_I64 : (aty == IR_I32 ? IR_I64 : aty),
+                   afl, ps_slot_addr(p, slot_a), 0);
+    }
+    u32 v = ps_cvt(p, ps_val(p, &x), x.type, rt);
+    ps_e(p, IR_STORE, IR_VOID, fl, ps_slot_addr(p, slot_r), v);
+  }
+  ir_br(&p->ir, join);
+  ps_place(p, join);
+  if (has) {
+    op->val = ps_e(p, IR_LOAD, ps_is_mem(p, rt) || ty == IR_I32 ? IR_I64 : ty, fl,
+                   ps_slot_addr(p, slot_r), 0);
+  }
+}
 
 static void ps_cond_expr(Parser *p, Operand *op) {
   ps_binary(p, op, 1);
@@ -7363,10 +9811,34 @@ static void ps_cond_expr(Parser *p, Operand *op) {
   }
   Operand c = *op;
   Operand a, b;
+  // The first arm stores its value, unconverted, in slot_a and jumps to a
+  // block placed after the second arm, which converts it once the result's
+  // type is known
+  u32 arm_a = ps_block(p), arm_b = ps_block(p), conv_a = ps_block(p), join = ps_block(p);
+  u32 slot_a = 0, slot_r = 0;
+  bool emit = p->emit;
+  if (emit) {
+    slot_a = ir_slot(&p->ir, 8, 8);
+    slot_r = ir_slot(&p->ir, 8, 8);
+    ps_branch(p, &c, arm_a, arm_b);
+    ps_place(p, arm_a);
+  }
   if (ps_is(p, TOK_COLON)) {
     a = c; // GNU's x ?: y
   } else {
     ps_expr(p, &a);
+  }
+  if (a.kind != OK_ERROR) {
+    ps_rvalue(p, &a);
+  }
+  if (emit) {
+    if (a.kind == OK_RVAL && (ps_irty(p, a.type) != IR_VOID || ps_is_mem(p, a.type))) {
+      u8 ty = ps_irty(p, a.type);
+      ps_e(p, IR_STORE, IR_VOID, ps_is_float_ir(ty) ? ps_lg(ty == IR_F32 ? 4 : 8) : MW_64,
+           ps_slot_addr(p, slot_a), ps_val(p, &a));
+    }
+    ir_br(&p->ir, conv_a);
+    ps_place(p, arm_b);
   }
   if (!ps_accept(p, TOK_COLON)) {
     ps_expected_after(p, "':'");
@@ -7379,12 +9851,18 @@ static void ps_cond_expr(Parser *p, Operand *op) {
     ps_op_error(op, loc);
     return;
   }
-  ps_rvalue(p, &a);
   ps_rvalue(p, &b);
+  Operand a0 = a, b0 = b;
   if ((a.flags | b.flags | c.flags) & OF_ANY) {
     *op = (a.flags & OF_ANY) ? b : a;
     op->flags |= OF_ANY;
     op->loc = loc;
+    if (emit) {
+      // Not a constant: which operand it is depends on the condition
+      ps_op_rval(op, op->type);
+      op->flags |= OF_ANY | OF_RUNTIME;
+    }
+    ps_cond_join(p, op, &a0, &b0, slot_a, slot_r, conv_a, join);
     return;
   }
   TypeId ta = a.type, tb = b.type, rt;
@@ -7437,6 +9915,7 @@ static void ps_cond_expr(Parser *p, Operand *op) {
                                : 0);
       chosen.loc = loc;
       *op = chosen;
+      ps_cond_join(p, op, &a0, &b0, slot_a, slot_r, conv_a, join);
       return;
     }
     if (chosen.kind == OK_ADDR) {
@@ -7444,6 +9923,7 @@ static void ps_cond_expr(Parser *p, Operand *op) {
       chosen.flags &= (u16)~OF_NPC;
       chosen.loc = loc;
       *op = chosen;
+      ps_cond_join(p, op, &a0, &b0, slot_a, slot_r, conv_a, join);
       return;
     }
   }
@@ -7452,6 +9932,7 @@ static void ps_cond_expr(Parser *p, Operand *op) {
   op->kind = OK_RVAL;
   op->flags = (a.flags | b.flags | c.flags) & OF_RUNTIME;
   op->loc = loc;
+  ps_cond_join(p, op, &a0, &b0, slot_a, slot_r, conv_a, join);
 }
 
 static bool ps_is_assign_op(u8 k) {
@@ -7526,13 +10007,22 @@ static void ps_assign(Parser *p, Operand *op) {
     op->loc = loc;
     return;
   }
+  Operand lv = *op;
+  if (p->emit && (lv.flags & OF_ADDR_KNOWN) && k != TOK_ASSIGN) {
+    // One address for the load and the store
+    lv.flags &= (u16)~OF_ADDR_KNOWN;
+    lv.val = ps_addr(p, op);
+  }
+  u32 result = 0;
   if (k == TOK_ASSIGN) {
     rhs.loc = rhs.loc; // Clang reports conversion errors at the operator
     Operand r = rhs;
     r.loc = oploc;
-    ps_convert(p, &r, lt, CV_ASSIGN);
+    if (ps_convert(p, &r, lt, CV_ASSIGN) && p->emit) {
+      result = ps_store(p, &lv, ps_val(p, &r));
+    }
   } else {
-    Operand l = *op;
+    Operand l = lv;
     ps_rvalue(p, &l);
     ps_apply_binary(p, ps_assign_binop(k), &l, &rhs, oploc);
     if (l.kind != OK_ERROR && type_is_pointer(&p->tt, lt) == false &&
@@ -7541,10 +10031,14 @@ static void ps_assign(Parser *p, Operand *op) {
       l.loc = oploc;
       ps_convert(p, &l, lt, CV_ASSIGN);
     }
+    if (l.kind != OK_ERROR && p->emit) {
+      result = ps_store(p, &lv, ps_cvt(p, ps_val(p, &l), l.type, lt));
+    }
   }
   ps_op_rval(op, lt);
   op->flags = OF_RUNTIME;
   op->loc = loc;
+  op->val = result;
 }
 
 static void ps_expr(Parser *p, Operand *op) {
@@ -7714,14 +10208,46 @@ static void ps_switch_stmt(Parser *p) {
     }
   }
   SwitchCtx sc = {.start = (u32)(p->cases.len / 16), .has_default = false, .type = t};
+  // The value goes to a slot; the dispatch on it comes after the body,
+  // once the cases are known
+  u32 slot = 0, dispatch = ps_block(p), end = ps_block(p);
+  bool emit = p->emit && !bad;
+  if (emit) {
+    slot = ir_slot(&p->ir, 8, 8);
+    u32 v = ps_cvt(p, ps_val(p, &op), op.type, t);
+    ps_e(p, IR_STORE, IR_VOID, ps_mw(p, t), ps_slot_addr(p, slot), v);
+    ir_br(&p->ir, dispatch);
+  }
   BufAppend(&p->switches, &sc, sizeof(sc));
+  u32 saved_brk = p->brk;
+  p->brk = end;
   p->breaks++;
   ps_scope_push(p, 0);
   ps_statement(p);
   ps_scope_pop(p);
   p->breaks--;
+  p->brk = saved_brk;
+  SwitchCtx *top = ps_switch_top(p);
+  if (emit) {
+    ir_br(&p->ir, end);
+    ps_place(p, dispatch);
+    u32 v = ps_e(p, IR_LOAD, ps_irty(p, t), ps_mw(p, t), ps_slot_addr(p, slot), 0);
+    u32 n = (u32)(p->cases.len / 16) - sc.start;
+    const i64 *cases = (const i64 *)(void *)p->cases.data + 2 * sc.start;
+    const u32 *blocks = (const u32 *)(void *)p->case_blocks.data + sc.start;
+    u32 head[2] = {n, top->has_default ? top->dflt : end};
+    u32 at = ir_extra_add(&p->ir, head, 2);
+    for (u32 k = 0; k < n; k++) {
+      u32 w[5] = {(u32)cases[2 * k], (u32)((u64)cases[2 * k] >> 32), (u32)cases[2 * k + 1],
+                  (u32)((u64)cases[2 * k + 1] >> 32), blocks[k]};
+      ir_extra_add(&p->ir, w, 5);
+    }
+    ps_e(p, IR_SWITCH, IR_VOID, 0, v, at);
+    ps_place(p, end);
+  }
   p->switches.len -= sizeof(SwitchCtx);
   p->cases.len = (u64)sc.start * 16;
+  p->case_blocks.len = (u64)sc.start * 4;
 }
 
 static SwitchCtx *ps_switch_top(Parser *p) {
@@ -7791,6 +10317,9 @@ static void ps_case_stmt(Parser *p) {
     }
     i64 pair[2] = {lo, hi};
     BufAppend(&p->cases, pair, sizeof(pair));
+    u32 blk = ps_block(p);
+    BufAppend(&p->case_blocks, &blk, sizeof(blk));
+    ps_place(p, blk);
   }
   if (ps_is(p, TOK_RBRACE)) {
     return; // a label at the end of a block: a C23 extension
@@ -7955,6 +10484,7 @@ static void ps_return_stmt(Parser *p) {
       ps_error(p, loc, "non-void function '%.*s' should return a value", PS_NAME(p, fd->name));
     }
     ps_advance(p);
+    ps_gen_return(p, NULL);
     return;
   }
   Operand op;
@@ -7970,7 +10500,12 @@ static void ps_return_stmt(Parser *p) {
         ps_error(p, loc, "non-void function '%.*s' should return a value", PS_NAME(p, fd->name));
       }
     } else {
-      ps_convert(p, &op, ret, CV_RETURN);
+      if (ps_convert(p, &op, ret, CV_RETURN)) {
+        ps_gen_return(p, &op);
+      }
+    }
+    if (type_is_void(ret) || type_is_void(op.type)) {
+      ps_gen_return(p, NULL);
     }
   } else if (!ps_is(p, TOK_SEMI)) {
     ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
@@ -8007,26 +10542,37 @@ static void ps_for_stmt(Parser *p) {
       ps_accept(p, TOK_SEMI);
     }
   }
+  u32 cond = ps_block(p), inc_b = ps_block(p), body = ps_block(p), end = ps_block(p);
+  ps_place(p, cond);
   if (!ps_is(p, TOK_SEMI)) {
     Operand c;
     ps_expr(p, &c);
     ps_condition(p, &c);
+    ps_branch(p, &c, body, end);
+  } else {
+    ps_jump(p, body);
   }
   if (!ps_accept(p, TOK_SEMI)) {
     ps_expected_after(p, "';' in 'for' statement specifier");
     ps_skip_until(p, SKIP_SEMI | SKIP_RPAREN, false);
     ps_accept(p, TOK_SEMI);
   }
+  ps_place(p, inc_b);
   if (!ps_is(p, TOK_RPAREN)) {
     Operand inc;
     ps_expr(p, &inc);
   }
+  ps_jump(p, cond);
+  ps_place(p, body);
   if (!ps_accept(p, TOK_RPAREN)) {
     ps_expected_after(p, "')'");
     ps_note(p, lp, "to match this '('");
     ps_skip_until(p, SKIP_RPAREN | SKIP_LBRACE | SKIP_SEMI, false);
     ps_accept(p, TOK_RPAREN);
   }
+  u32 sb = p->brk, sc = p->cont;
+  p->brk = end;
+  p->cont = inc_b;
   p->loops++;
   p->breaks++;
   ps_scope_push(p, 0);
@@ -8034,6 +10580,10 @@ static void ps_for_stmt(Parser *p) {
   ps_scope_pop(p);
   p->loops--;
   p->breaks--;
+  p->brk = sb;
+  p->cont = sc;
+  ps_jump(p, inc_b);
+  ps_place(p, end);
   ps_scope_pop(p);
 }
 
@@ -8096,6 +10646,9 @@ static void ps_statement(Parser *p) {
       ps_advance(p);
       ps_advance(p);
       ps_label_def(p, name, loc);
+      if (p->emit) {
+        ps_place(p, ps_label_block(p, name));
+      }
       Attrs a = {0};
       ps_attributes(p, &a);
       if (ps_is(p, TOK_RBRACE)) {
@@ -8118,23 +10671,39 @@ static void ps_statement(Parser *p) {
         return;
       }
       ps_condition(p, &c);
+      u32 tb = ps_block(p), eb = ps_block(p);
+      ps_branch(p, &c, tb, eb);
+      ps_place(p, tb);
       ps_scope_push(p, 0);
       ps_statement(p);
       ps_scope_pop(p);
       if (ps_accept_kw(p, ID_ELSE)) {
+        u32 end = ps_block(p);
+        ps_jump(p, end);
+        ps_place(p, eb);
         ps_scope_push(p, 0);
         ps_statement(p);
         ps_scope_pop(p);
+        ps_place(p, end);
+      } else {
+        ps_place(p, eb);
       }
       return;
     }
     case ID_WHILE: {
       ps_advance(p);
+      u32 cond = ps_block(p), body = ps_block(p), end = ps_block(p);
+      ps_place(p, cond);
       Operand c;
       if (!ps_paren_cond(p, &c, "while")) {
         return;
       }
       ps_condition(p, &c);
+      ps_branch(p, &c, body, end);
+      ps_place(p, body);
+      u32 sb = p->brk, sc = p->cont;
+      p->brk = end;
+      p->cont = cond;
       p->loops++;
       p->breaks++;
       ps_scope_push(p, 0);
@@ -8142,10 +10711,19 @@ static void ps_statement(Parser *p) {
       ps_scope_pop(p);
       p->loops--;
       p->breaks--;
+      p->brk = sb;
+      p->cont = sc;
+      ps_jump(p, cond);
+      ps_place(p, end);
       return;
     }
     case ID_DO: {
       ps_advance(p);
+      u32 body = ps_block(p), cond = ps_block(p), end = ps_block(p);
+      ps_place(p, body);
+      u32 sb = p->brk, sc = p->cont;
+      p->brk = end;
+      p->cont = cond;
       p->loops++;
       p->breaks++;
       ps_scope_push(p, 0);
@@ -8153,6 +10731,9 @@ static void ps_statement(Parser *p) {
       ps_scope_pop(p);
       p->loops--;
       p->breaks--;
+      p->brk = sb;
+      p->cont = sc;
+      ps_place(p, cond);
       if (!ps_accept_kw(p, ID_WHILE)) {
         ps_expected(p, "'while' in do/while loop");
         ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
@@ -8164,6 +10745,8 @@ static void ps_statement(Parser *p) {
         return;
       }
       ps_condition(p, &c);
+      ps_branch(p, &c, body, end);
+      ps_place(p, end);
       if (!ps_accept(p, TOK_SEMI)) {
         ps_expected_after(p, "';' after do/while statement");
       }
@@ -8190,6 +10773,8 @@ static void ps_statement(Parser *p) {
         ps_error(p, loc, "multiple default labels in one switch");
       } else {
         sc->has_default = true;
+        sc->dflt = ps_block(p);
+        ps_place(p, sc->dflt);
       }
       if (ps_is(p, TOK_RBRACE)) {
         return;
@@ -8202,8 +10787,16 @@ static void ps_statement(Parser *p) {
       if (ps_accept(p, TOK_STAR)) {
         Operand e;
         ps_expr(p, &e);
+        if (e.kind != OK_ERROR && p->emit) {
+          ps_rvalue(p, &e);
+          ps_e(p, IR_IJMP, IR_VOID, 0, ps_val(p, &e), 0);
+        }
       } else if (ps_is(p, TOK_IDENT)) {
+        u32 name = p->tok.payload;
         ps_use_label(p);
+        if (p->emit) {
+          ir_br(&p->ir, ps_label_block(p, name));
+        }
       } else {
         ps_expected(p, "identifier");
         ps_skip_until(p, SKIP_SEMI | SKIP_RBRACE, false);
@@ -8219,6 +10812,8 @@ static void ps_statement(Parser *p) {
       ps_advance(p);
       if (p->loops == 0) {
         ps_error(p, loc, "'continue' statement not in loop statement");
+      } else {
+        ps_jump(p, p->cont);
       }
       if (!ps_accept(p, TOK_SEMI)) {
         ps_expected_after(p, "';' after continue statement");
@@ -8228,6 +10823,8 @@ static void ps_statement(Parser *p) {
       ps_advance(p);
       if (p->breaks == 0) {
         ps_error(p, loc, "'break' statement not in loop or switch statement");
+      } else {
+        ps_jump(p, p->brk);
       }
       if (!ps_accept(p, TOK_SEMI)) {
         ps_expected_after(p, "';' after break statement");
@@ -8333,6 +10930,19 @@ static Parser *ps_acquire(void) {
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufInit(bufs[i], PS_BUF_RESERVE);
   }
+  Buf *gen[] = {&p->sym_names, &p->call_args,   &p->call_words, &p->data,
+                &p->data_relocs, &p->tentatives, &p->label_syms, &p->case_blocks,
+                &p->asm_label};
+  for (u32 i = 0; i < LEX_COUNT(gen); i++) {
+    BufInit(gen[i], PS_GEN_RESERVE);
+  }
+  p->syms = platform_reserve(names);
+  if (p->syms == NULL || !platform_commit(p->syms, names)) {
+    return NULL;
+  }
+  ir_init(&p->ir);
+  a64_init(&p->a64);
+  obj_init(&p->own_obj);
   types_init(&p->tt, &TARGET_ARM64_DARWIN);
   p->batch = calloc(PS_BATCH, sizeof(PPToken));
   return p;
@@ -8411,6 +11021,23 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufReset(bufs[i]);
   }
+  // The object, when there is one to make
+  const u32 *sn = (const u32 *)(void *)p->sym_names.data;
+  for (u32 k = 0; k < (u32)(p->sym_names.len / 4); k++) {
+    p->syms[sn[k]] = 0;
+  }
+  Buf *gen[] = {&p->sym_names, &p->call_args,   &p->call_words, &p->data,
+                &p->data_relocs, &p->tentatives, &p->label_syms, &p->case_blocks,
+                &p->asm_label};
+  for (u32 i = 0; i < LEX_COUNT(gen); i++) {
+    BufReset(gen[i]);
+  }
+  if (p->obj != NULL) {
+    obj_reset(p->obj);
+  }
+  p->emit = p->gen_fn = false;
+  memset(&p->init, 0, sizeof(p->init));
+  p->brk = p->cont = 0;
   Decl none = {0};
   ps_new_decl(p, none);
   TagBind tnone = {0};
@@ -8458,6 +11085,7 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
   }
   if (!p->stop) {
     ps_check_tentative(p);
+    ps_gen_unit_end(p);
   }
   ps_unit_end(p);
 }

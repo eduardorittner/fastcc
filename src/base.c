@@ -1412,6 +1412,52 @@ static bool platform_posix_process_run(char *const *argv, u8 *out, u64 out_cap,
   return true;
 }
 
+static bool platform_posix_spawn(char *const *argv, const char *cwd, char **envp,
+                                 PlatformFile out, PlatformFile err, i32 *status) {
+  pid_t pid = fork();
+  if (pid < 0) {
+    return false;
+  }
+  if (pid == 0) {
+    if (cwd != NULL && chdir(cwd) != 0) {
+      _exit(127);
+    }
+    dup2((int)out.handle, 1);
+    dup2((int)err.handle, 2);
+    if (envp != NULL) {
+      environ = envp;
+    }
+    execvp(argv[0], argv);
+    _exit(127);
+  }
+  int st;
+  while (waitpid(pid, &st, 0) < 0) {
+    if (errno != EINTR) {
+      return false;
+    }
+  }
+  *status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+  return true;
+}
+
+// A path for a temporary file named name, in the directory the environment
+// envp names for them
+static bool platform_posix_temp_path(char *out, u64 cap, char *const *envp, const char *name) {
+  const char *dir = NULL;
+  for (u32 i = 0; envp != NULL && envp[i] != NULL; i++) {
+    if (memcmp(envp[i], "TMPDIR=", 7) == 0 && envp[i][7] != 0) {
+      dir = envp[i] + 7;
+    }
+  }
+  if (dir == NULL) {
+    dir = "/tmp";
+  }
+  u64 dl = strlen(dir);
+  bool slash = dl > 0 && dir[dl - 1] == '/';
+  int n = snprintf(out, cap, "%s%s%s", dir, slash ? "" : "/", name);
+  return n > 0 && (u64)n < cap;
+}
+
 static bool platform_posix_is_kept(long fd, const u64 *keep, u32 keep_count) {
   for (u32 i = 0; i < keep_count; i++) {
     if (keep[i] == (u64)fd) {
@@ -1593,6 +1639,25 @@ static void platform_win32_process_exit(i32 status) {
 }
 
 // Running child processes is not supported on Windows yet
+static bool platform_win32_spawn(char *const *argv, const char *cwd, char **envp,
+                                 PlatformFile out, PlatformFile err, i32 *status) {
+  (void)argv;
+  (void)cwd;
+  (void)envp;
+  (void)out;
+  (void)err;
+  (void)status;
+  return false;
+}
+
+static bool platform_win32_temp_path(char *out, u64 cap, char *const *envp, const char *name) {
+  (void)out;
+  (void)cap;
+  (void)envp;
+  (void)name;
+  return false;
+}
+
 static bool platform_win32_process_run(char *const *argv, u8 *out, u64 out_cap,
                                        u64 *out_len, i32 *status) {
   (void)argv;
@@ -1775,6 +1840,45 @@ bool platform_process_run(char *const *argv, u8 *out, u64 out_cap,
   return platform_posix_process_run(argv, out, out_cap, out_len, status);
 #elif defined(_WIN32)
   return platform_win32_process_run(argv, out, out_cap, out_len, status);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// Runs a program, found through the search path, in the directory cwd with
+// the environment envp, its standard output and error going to out and err,
+// and waits for it. status gets its exit status. Returns false if it cannot
+// be started.
+bool platform_spawn(char *const *argv, const char *cwd, char **envp, PlatformFile out,
+                    PlatformFile err, i32 *status) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_spawn(argv, cwd, envp, out, err, status);
+#elif defined(_WIN32)
+  return platform_win32_spawn(argv, cwd, envp, out, err, status);
+#else
+#error "unsupported OS"
+#endif
+}
+
+// The program that links objects into programs: the C compiler driver the
+// system provides
+const char *platform_link_driver(void) {
+#if defined(__APPLE__) || defined(__linux__)
+  return "cc";
+#elif defined(_WIN32)
+  return "link";
+#else
+#error "unsupported OS"
+#endif
+}
+
+// Writes into out the path of a temporary file named name, in the directory
+// the environment envp gives for temporary files
+bool platform_temp_path(char *out, u64 cap, char *const *envp, const char *name) {
+#if defined(__APPLE__) || defined(__linux__)
+  return platform_posix_temp_path(out, cap, envp, name);
+#elif defined(_WIN32)
+  return platform_win32_temp_path(out, cap, envp, name);
 #else
 #error "unsupported OS"
 #endif

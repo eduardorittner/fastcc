@@ -90,6 +90,8 @@ typedef enum {
   DRIVER_BENCH,       // --fastcc-lex-bench
   DRIVER_PREPROCESS,  // -E
   DRIVER_SYNTAX,      // -fsyntax-only
+  DRIVER_COMPILE,     // -c: an object file per input
+  DRIVER_LINK,        // objects linked into a program, the default
 } DriverAction;
 
 typedef struct {
@@ -104,6 +106,8 @@ typedef struct {
   bool markers;     // line markers in -E output; -P turns them off
   bool time;        // --fastcc-time: report where the request's time went
   u64 start_ns;     // when the request began, for --fastcc-time
+  bool print_ir;    // --fastcc-ir: the IR as text instead of objects
+  const char **objects; // for each input, the object file it compiles to
 } DriverOptions;
 
 static void driver_flush(PlatformFile f, Buf *out) {
@@ -448,6 +452,8 @@ static void driver_syntax_file(WorkCtx *ctx, DriverFile *f) {
   bool begun = pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd);
   u64 t1 = platform_time_ns();
   if (begun && ps != NULL) {
+    ps->obj = NULL;
+    ps->print_ir = NULL;
     ps_unit(ps, pp, opt->time);
   }
   u64 t2 = platform_time_ns();
@@ -469,6 +475,43 @@ static void driver_syntax_file(WorkCtx *ctx, DriverFile *f) {
   pp_release(pp);
 }
 
+// Compiles one input into an object file's bytes, in f->out
+static void driver_compile_file(WorkCtx *ctx, DriverFile *f) {
+  DriverLex *dl = f->dl;
+  const DriverOptions *opt = dl->opt;
+  DriverLocal *d = driver_local(ctx);
+  lex_set_features(&d->lx, dl->features);
+  DriverLoad load = {.ctx = ctx, .f = f, .d = d};
+  PP *pp = pp_acquire();
+  pp->load = driver_load;
+  pp->load_ctx = &load;
+  pp->lx = &d->lx;
+  pp->idents = &driver_idents;
+  pp->dirs = &dl->dirs;
+  Parser *ps = ps_acquire();
+  u64 t0 = platform_time_ns();
+  bool begun = pp_begin(pp, &opt->pp, dl->inputs[f->input], dl->req->cwd);
+  if (begun && ps != NULL) {
+    ps->obj = &ps->own_obj;
+    ps->print_ir = opt->print_ir ? &f->out : NULL;
+    ps_unit(ps, pp, opt->time);
+  }
+  f->parse_ns += platform_time_ns() - t0;
+  BufAppend(&f->err, pp->diag.data, pp->diag.len);
+  if (!begun || pp->errors > 0 || pp->fatal || ps == NULL) {
+    f->error = ps == NULL ? "out of memory" : "";
+  } else if (!opt->print_ir) {
+    macho_write(ps->obj, &f->out);
+  }
+  if (ps != NULL) {
+    ps->obj = NULL;
+    ps->print_ir = NULL;
+    ps_release(ps);
+  }
+  pp_end(pp);
+  pp_release(pp);
+}
+
 static void driver_lex_file(WorkCtx *ctx, void *arg) {
   DriverFile *f = arg;
   DriverLex *dl = f->dl;
@@ -480,6 +523,10 @@ static void driver_lex_file(WorkCtx *ctx, void *arg) {
   }
   if (opt->action == DRIVER_SYNTAX) {
     driver_syntax_file(ctx, f);
+    return;
+  }
+  if (opt->action == DRIVER_COMPILE || opt->action == DRIVER_LINK) {
+    driver_compile_file(ctx, f);
     return;
   }
   DriverLocal *d = driver_local(ctx);
@@ -603,6 +650,19 @@ static void driver_lex_start(WorkCtx *ctx, DriverFile *f, u32 input) {
   work_submit(ctx->pool, ctx, &f->group, WORK_JOB, driver_lex_file, f);
 }
 
+// Writes an object file's bytes to path
+static bool driver_write_object(Request *req, const char *path, const Buf *bytes) {
+  char abs[DRIVER_PATH_MAX];
+  PlatformFile file;
+  if (!platform_path_resolve(abs, sizeof(abs), req->cwd, path) ||
+      !platform_file_create(abs, req->umask, &file)) {
+    return false;
+  }
+  bool ok = platform_file_write(file, bytes->data, bytes->len);
+  platform_file_close(file);
+  return ok;
+}
+
 static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
                       u32 count, const DriverOptions *opt, PlatformFile out_file) {
   DriverLex *dl = ArenaPush(ctx->arena, sizeof(DriverLex), 64);
@@ -616,8 +676,9 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
   lex_keywords(opt->dialect, &dl->keywords);
   cache_session_begin(&dl->session);
   pp_dir_session_begin(&dl->dirs);
+  bool compile = opt->action == DRIVER_COMPILE || opt->action == DRIVER_LINK;
   bool dump = opt->action == DRIVER_DUMP || opt->action == DRIVER_DUMP_TOKENS ||
-              opt->action == DRIVER_PREPROCESS;
+              opt->action == DRIVER_PREPROCESS || compile;
 
   u32 threads = ctx->pool->workers + (ctx == work_pool_owner(ctx->pool));
   u32 window = opt->jobs != 0 ? opt->jobs : DRIVER_WINDOW_PER_THREAD * threads;
@@ -657,6 +718,13 @@ static i32 driver_lex(Request *req, WorkCtx *ctx, const char **inputs,
         driver_error(req, f->error, inputs[i]);
       }
       status = 1;
+    }
+    if (compile && !opt->print_ir) {
+      if (f->error == NULL && !driver_write_object(req, opt->objects[i], &f->out)) {
+        driver_error(req, "cannot write", opt->objects[i]);
+        status = 1;
+      }
+      BufReset(&f->out);
     }
     if (f->error == NULL || opt->action == DRIVER_PREPROCESS ||
         opt->action == DRIVER_SYNTAX) {
@@ -852,6 +920,98 @@ static void driver_pp_release(DriverPP *p) {
   }
 }
 
+// One argument for the linker: arg itself, or the object of C input input
+typedef struct {
+  const char *arg;
+  i32 input; // or -1
+} DriverLinkItem;
+
+static bool driver_ends_with(const char *s, const char *suffix) {
+  u64 n = strlen(s), m = strlen(suffix);
+  return n >= m && memcmp(s + n - m, suffix, m) == 0;
+}
+
+static bool driver_is_c(const char *path) {
+  return driver_ends_with(path, ".c") || driver_ends_with(path, ".i") ||
+         strcmp(path, "-") == 0;
+}
+
+// Linker options that take the next argument as their value
+static bool driver_link_valued(const char *arg) {
+  static const char *const names[] = {"-framework",     "-undefined",      "-install_name",
+                                      "-current_version", "-compatibility_version",
+                                      "-weak_framework", "-exported_symbols_list",
+                                      "-bundle_loader"};
+  for (u32 k = 0; k < LEX_COUNT(names); k++) {
+    if (strcmp(arg, names[k]) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The object file each input compiles to: output, for one input; with -c,
+// the input's name with .o, in the working directory; for a link, a file
+// of the temporary directory
+static const char **driver_object_paths(Request *req, Arena *arena, const char **inputs,
+                                        u32 count, const char *output, bool temp) {
+  const char **paths = ArenaPush(arena, sizeof(char *) * (count ? count : 1), 8);
+  for (u32 k = 0; k < count; k++) {
+    if (temp) {
+      char name[96], path[DRIVER_PATH_MAX];
+      snprintf(name, sizeof(name), "fastcc-%llu-%llu-%u.o",
+               (unsigned long long)platform_process_id(),
+               (unsigned long long)platform_time_ns(), k);
+      if (!platform_temp_path(path, sizeof(path), req->envp, name)) {
+        return NULL;
+      }
+      u64 n = strlen(path);
+      char *copy = ArenaPush(arena, n + 1, 1);
+      memcpy(copy, path, n + 1);
+      paths[k] = copy;
+      continue;
+    }
+    if (output != NULL) {
+      paths[k] = output;
+      continue;
+    }
+    const char *in = inputs[k];
+    const char *base = in + platform_path_dir_len(in);
+    while (*base == '/') {
+      base++;
+    }
+    u64 n = strlen(base);
+    if (n >= 2 && base[n - 2] == '.') {
+      n -= 2;
+    }
+    char *path = ArenaPush(arena, n + 3, 1);
+    memcpy(path, base, n);
+    memcpy(path + n, ".o", 3);
+    paths[k] = path;
+  }
+  return paths;
+}
+
+// Links the objects and the linker's arguments into output, or a.out
+static i32 driver_link(Request *req, Arena *arena, const DriverLinkItem *items, u32 n,
+                       const char **objects, const char *output) {
+  char **argv = ArenaPush(arena, sizeof(char *) * (n + 8), 8);
+  u32 k = 0;
+  argv[k++] = (char *)platform_link_driver();
+  argv[k++] = "-o";
+  argv[k++] = (char *)(output != NULL ? output : "a.out");
+  for (u32 i = 0; i < n; i++) {
+    argv[k++] = (char *)(items[i].input >= 0 ? objects[items[i].input] : items[i].arg);
+  }
+  argv[k] = NULL;
+  i32 status;
+  if (!platform_spawn(argv, req->cwd, req->envp, req->out, req->err, &status)) {
+    driver_error(req, "cannot run the linker", argv[0]);
+    return 1;
+  }
+  return status == 0 ? 0 : 1;
+}
+
 // Runs a request on a thread of the work pool, ctx being its context
 i32 driver_run(Request *req, WorkCtx *ctx) {
   u64 start_ns = platform_time_ns();
@@ -863,7 +1023,11 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
   }
   const char **inputs = ArenaPush(arena, sizeof(char *) * req->argc, 8);
   u32 count = 0;
-  DriverOptions opt = {.action = DRIVER_LEX,
+  // What the linker gets, in order: its own arguments, and inputs that are
+  // not C, as themselves; C inputs as the index of their object
+  DriverLinkItem *items = ArenaPush(arena, sizeof(DriverLinkItem) * req->argc, 8);
+  u32 item_count = 0;
+  DriverOptions opt = {.action = DRIVER_LINK,
                        .dialect = {.version = STD_C17, .gnu = true},
                        .window = FILE_STREAM_WINDOW,
                        .memory = false,
@@ -1016,14 +1180,58 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
         goto done;
       }
       opt.jobs = (u32)n;
-    } else if (strncmp(arg, "-W", 2) == 0) {
-      // Warnings come with the later phases
+    } else if (strcmp(arg, "-c") == 0) {
+      opt.action = DRIVER_COMPILE;
+    } else if (strcmp(arg, "--fastcc-lex") == 0) {
+      opt.action = DRIVER_LEX;
+    } else if (strcmp(arg, "--fastcc-ir") == 0) {
+      opt.print_ir = true;
+    } else if (strncmp(arg, "-Wl,", 4) == 0 || strncmp(arg, "-l", 2) == 0 ||
+               strncmp(arg, "-L", 2) == 0 || strcmp(arg, "-shared") == 0 ||
+               strcmp(arg, "-dynamiclib") == 0 || strcmp(arg, "-bundle") == 0 ||
+               strcmp(arg, "-rdynamic") == 0 || strcmp(arg, "-static") == 0) {
+      items[item_count++] = (DriverLinkItem){.arg = arg, .input = -1};
+      if (strcmp(arg, "-L") == 0 && i + 1 < req->argc) {
+        items[item_count++] = (DriverLinkItem){.arg = req->argv[++i], .input = -1};
+      }
+    } else if (driver_link_valued(arg)) {
+      // A linker option with a value, such as -framework Name
+      if (i + 1 >= req->argc) {
+        driver_error(req, "argument to option missing", arg);
+        goto done;
+      }
+      items[item_count++] = (DriverLinkItem){.arg = arg, .input = -1};
+      items[item_count++] = (DriverLinkItem){.arg = req->argv[++i], .input = -1};
+    } else if (strcmp(arg, "-MF") == 0 || strcmp(arg, "-MT") == 0 ||
+               strcmp(arg, "-MQ") == 0 || strcmp(arg, "-arch") == 0 ||
+               strcmp(arg, "-target") == 0) {
+      // Dependency files are not written yet; one target only
+      if (i + 1 >= req->argc) {
+        driver_error(req, "argument to option missing", arg);
+        goto done;
+      }
+      i++;
+    } else if (strncmp(arg, "-W", 2) == 0 || strncmp(arg, "-g", 2) == 0 ||
+               strncmp(arg, "-f", 2) == 0 || strncmp(arg, "-m", 2) == 0 ||
+               strcmp(arg, "-pthread") == 0 || strcmp(arg, "-pipe") == 0 ||
+               strcmp(arg, "-w") == 0 || strncmp(arg, "-pedantic", 9) == 0 ||
+               strcmp(arg, "-MD") == 0 || strcmp(arg, "-MMD") == 0 ||
+               strcmp(arg, "-MP") == 0 || strncmp(arg, "--target=", 9) == 0) {
+      // Warnings come with the later phases; the rest changes nothing here
     } else if (arg[0] == '-' && arg[1] != 0) {
       driver_error(req, "unknown argument", arg);
       goto done;
-    } else {
+    } else if (driver_is_c(arg) || opt.action != DRIVER_LINK) {
+      items[item_count++] = (DriverLinkItem){.arg = arg, .input = (i32)count};
       inputs[count++] = arg;
+    } else {
+      items[item_count++] = (DriverLinkItem){.arg = arg, .input = -1};
     }
+  }
+  if (opt.action == DRIVER_LINK && count == 0 && item_count > 0 && !opt.print_ir) {
+    // Objects only: nothing to compile
+    status = driver_link(req, arena, items, item_count, NULL, output);
+    goto done;
   }
   if (count == 0) {
     driver_print(req->err, "fastcc: error: no input files\n");
@@ -1037,8 +1245,26 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
   opt.pp.features = lex_features(opt.dialect);
   opt.pp.events = opt.markers && opt.action == DRIVER_PREPROCESS;
   driver_pp_finish(ctx->arena, req, &pp, &opt.pp);
+  bool compile = opt.action == DRIVER_COMPILE || opt.action == DRIVER_LINK;
+  if (opt.print_ir && opt.action == DRIVER_LINK) {
+    opt.action = DRIVER_COMPILE;
+  }
+  if (compile && !opt.print_ir) {
+    if (opt.action == DRIVER_COMPILE && output != NULL && count > 1) {
+      driver_print(req->err,
+                   "fastcc: error: cannot specify -o when generating multiple output files\n");
+      goto done;
+    }
+    opt.objects = driver_object_paths(req, arena, inputs, count,
+                                      opt.action == DRIVER_LINK ? NULL : output,
+                                      opt.action == DRIVER_LINK);
+    if (opt.objects == NULL) {
+      driver_print(req->err, "fastcc: error: cannot name the object files\n");
+      goto done;
+    }
+  }
   PlatformFile out = req->out;
-  if (output != NULL && strcmp(output, "-") != 0) {
+  if (output != NULL && strcmp(output, "-") != 0 && (!compile || opt.print_ir)) {
     char abs[DRIVER_PATH_MAX];
     if (!platform_path_resolve(abs, sizeof(abs), req->cwd, output) ||
         !platform_file_create(abs, req->umask, &out)) {
@@ -1049,6 +1275,17 @@ i32 driver_run(Request *req, WorkCtx *ctx) {
   status = driver_lex(req, ctx, inputs, count, &opt, out);
   if (out.handle != req->out.handle) {
     platform_file_close(out);
+  }
+  if (opt.action == DRIVER_LINK && !opt.print_ir) {
+    if (status == 0) {
+      status = driver_link(req, arena, items, item_count, opt.objects, output);
+    }
+    for (u32 k = 0; k < count; k++) {
+      char abs[DRIVER_PATH_MAX];
+      if (platform_path_resolve(abs, sizeof(abs), req->cwd, opt.objects[k])) {
+        platform_file_remove(abs);
+      }
+    }
   }
 done:
   driver_pp_release(&pp);
