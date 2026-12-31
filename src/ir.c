@@ -154,7 +154,8 @@ enum {
   X(RETADDR, 0)      /* the return address */                                  \
   X(FABS, 1)                                                                   \
   X(FSQRT, 1)                                                                  \
-  X(CRC32, 3)        /* flags: width, 4 for the Castagnoli polynomial */
+  X(CRC32, 3)        /* flags: width, 4 for the Castagnoli polynomial */    \
+  X(TLS, 0)          /* a: a thread-local variable's symbol; its address */
 
 typedef enum {
 #define IR_ENUM(name, uses) IR_##name,
@@ -376,9 +377,17 @@ typedef enum {
   SEC_CSTRING, // __TEXT,__cstring: string literals
   SEC_DATA,    // __DATA,__data
   SEC_DCONST,  // __DATA,__const: read-only data with relocations
+  SEC_TVARS,   // __DATA,__thread_vars: thread-local variables' descriptors
+  SEC_TDATA,   // __DATA,__thread_data: their initial values
   SEC_BSS,     // __DATA,__bss: zero-filled
+  SEC_TBSS,    // __DATA,__thread_bss: zero-filled initial values
   SEC_COUNT,
 } ObjSection;
+
+// Whether a section is zero-filled: sized, with no bytes
+static inline bool obj_zerofill(u32 sec) {
+  return sec == SEC_BSS || sec == SEC_TBSS;
+}
 
 typedef enum {
   RL_BRANCH26,
@@ -387,6 +396,8 @@ typedef enum {
   RL_GOT_PAGE21,
   RL_GOT_PAGEOFF12,
   RL_ABS64,
+  RL_TLV_PAGE21,    // a thread-local variable's descriptor, through the
+  RL_TLV_PAGEOFF12, // linker's table of them
 } ObjRelocKind;
 
 typedef struct {
@@ -425,7 +436,7 @@ typedef struct {
   Buf bytes[SEC_COUNT];
   Buf relocs[SEC_COUNT];
   u32 align[SEC_COUNT];
-  u64 bss_size;
+  u64 zero_size[SEC_COUNT]; // of the zero-filled sections
   Buf syms;   // ObjSym; symbol 0 is unused
   Buf names;  // NUL-terminated strings
   Buf unwind; // ObjUnwind
@@ -449,7 +460,7 @@ static void obj_reset(Obj *o) {
     o->align[s] = 1;
   }
   o->align[SEC_TEXT] = 4;
-  o->bss_size = 0;
+  memset(o->zero_size, 0, sizeof(o->zero_size));
   BufReset(&o->syms);
   BufReset(&o->names);
   BufReset(&o->unwind);
@@ -508,15 +519,20 @@ static u32 obj_align(Obj *o, ObjSection sec, u32 align) {
   if (align > o->align[sec]) {
     o->align[sec] = align;
   }
-  if (sec == SEC_BSS) {
-    o->bss_size = (o->bss_size + align - 1) & ~(u64)(align - 1);
-    return (u32)o->bss_size;
+  if (obj_zerofill(sec)) {
+    o->zero_size[sec] = (o->zero_size[sec] + align - 1) & ~(u64)(align - 1);
+    return (u32)o->zero_size[sec];
   }
   Buf *b = &o->bytes[sec];
   while (b->len & (align - 1)) {
     BufAppend(b, sec == SEC_TEXT ? "\0" : "\0", 1);
   }
   return (u32)b->len;
+}
+
+// The size of section sec
+static u64 obj_size(const Obj *o, u32 sec) {
+  return obj_zerofill(sec) ? o->zero_size[sec] : o->bytes[sec].len;
 }
 
 // Defines symbol s at the current end of sec, after aligning it
@@ -586,6 +602,9 @@ static void ir_print(const IrFunc *f, const Obj *o, const char *name, Buf *out) 
       break;
     case IR_SYM:
       ir_printf(out, " %s%+d", o ? obj_sym_name(o, x->a) : "?", (i32)x->b);
+      break;
+    case IR_TLS:
+      ir_printf(out, " %s", o ? obj_sym_name(o, x->a) : "?");
       break;
     case IR_SLOT:
       ir_printf(out, " slot%u", x->a);

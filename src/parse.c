@@ -343,6 +343,8 @@ typedef struct {
   Buf label_syms; // u32 pairs: a label's symbol and block
   Buf case_blocks; // u32 per case range: its block
   Buf asm_label;  // the asm label of the declarator being declared
+  u32 tlv_boot;   // the symbol of the runtime's thread-local setup, or 0
+  bool tls_def;   // the static object being defined is a thread-local's
   PsInit init;
   u32 brk, cont;  // where break and continue go
   u32 ret_slot;   // the slot holding the address of a big result
@@ -1047,9 +1049,6 @@ static u32 ps_decl_sym(Parser *p, u32 d) {
     }
     return x->spare - 1;
   }
-  if (x->flags & DF_THREAD) {
-    ps_unsupported(p, x->loc, "thread-local variables");
-  }
   u32 s = ps_name_sym(p, x->name, x->linkage == LINK_EXTERNAL ? SYM_EXTERN : 0);
   if (x->linkage == LINK_EXTERNAL) {
     obj_sym(p->obj, s)->flags |= SYM_EXTERN;
@@ -1082,8 +1081,42 @@ static const u8 *ps_string_bytes(Parser *p, const Operand *op) {
   return p->obj->bytes[x->sec - 1].data + x->value;
 }
 
+// Whether an operand's sym is a thread-local variable
+static bool ps_sym_tls(Parser *p, u32 sym) {
+  return sym != 0 && !(sym & PS_SYM_ANON) && (ps_decl(p, sym)->flags & DF_THREAD);
+}
+
+// The symbol for a thread-local variable's initial value
+static u32 ps_tls_init_sym(Parser *p, u32 sym) {
+  Obj *o = p->obj;
+  return obj_sym_new2(o, obj_sym_name(o, sym), obj_sym_name_len(o, sym),
+                      (const u8 *)"$tlv$init", 9, 0);
+}
+
+// Defines thread-local variable sym: its descriptor, which the linker and
+// the runtime use to find each thread's copy, made from init
+static void ps_tls_descriptor(Parser *p, u32 sym, u32 init) {
+  Obj *o = p->obj;
+  u32 at = obj_define(o, sym, SEC_TVARS, 8);
+  u8 zero[24] = {0};
+  BufAppend(&o->bytes[SEC_TVARS], zero, sizeof(zero));
+  if (p->tlv_boot == 0) {
+    p->tlv_boot = obj_sym_new(o, "__tlv_bootstrap", 15, SYM_EXTERN);
+  }
+  obj_reloc(o, SEC_TVARS, at, p->tlv_boot, 0, RL_ABS64);
+  obj_reloc(o, SEC_TVARS, at + 16, init, 0, RL_ABS64);
+}
+
 // --------------------------------------
 // Values
+
+// The address of the object an operand's sym names, plus off
+static u32 ps_sym_addr(Parser *p, u32 sym, i64 off) {
+  if (ps_sym_tls(p, sym)) {
+    return ps_add_off(p, ps_e(p, IR_TLS, IR_I64, 0, ps_sym(p, sym), 0), off);
+  }
+  return ps_e(p, IR_SYM, IR_I64, 0, ps_sym(p, sym), (u32)off);
+}
 
 static u32 ps_addr(Parser *p, const Operand *op) {
   if (!p->emit) {
@@ -1093,7 +1126,7 @@ static u32 ps_addr(Parser *p, const Operand *op) {
     if (op->sym == 0) {
       return ps_k(p, IR_I64, op->v.u);
     }
-    return ps_e(p, IR_SYM, IR_I64, 0, ps_sym(p, op->sym), (u32)op->v.i);
+    return ps_sym_addr(p, op->sym, op->v.i);
   }
   return op->val;
 }
@@ -1123,7 +1156,7 @@ static u32 ps_val(Parser *p, const Operand *op) {
     if (op->sym == 0) {
       return ps_k(p, ty == IR_I32 ? IR_I32 : IR_I64, op->v.u);
     }
-    return ps_e(p, IR_SYM, IR_I64, 0, ps_sym(p, op->sym), (u32)op->v.i);
+    return ps_sym_addr(p, op->sym, op->v.i);
   case OK_LVAL:
     return ps_addr(p, op);
   case OK_RVAL:
@@ -1535,6 +1568,21 @@ typedef struct {
 static bool ps_hfa_rec(Parser *p, TypeId t, TypeId *base, u32 *count) {
   t = ps_strip(p, t);
   u8 k = type_kind(&p->tt, t);
+  if (k == TY_VECTOR) {
+    // A short vector: an element of a homogeneous aggregate of vectors of
+    // its size
+    u64 size = type_size(&p->tt, t);
+    if (size != 8 && size != 16) {
+      return false;
+    }
+    if (*base != 0 && (type_kind(&p->tt, *base) != TY_VECTOR ||
+                       type_size(&p->tt, *base) != size)) {
+      return false;
+    }
+    *base = t;
+    *count += 1;
+    return *count <= 4;
+  }
   if (k == TY_FLOAT || k == TY_DOUBLE || k == TY_LDOUBLE) {
     TypeId b = k == TY_FLOAT ? T_FLOAT : T_DOUBLE;
     if (*base != 0 && *base != b) {
@@ -1965,6 +2013,9 @@ static void ps_static_end(Parser *p, PsInit saved, u32 sym, TypeId t) {
     is_const = (TY_QUALS(e) & TQ_CONST) != 0;
   }
   ObjSection sec = is_const ? (relocs ? SEC_DCONST : SEC_CONST) : SEC_DATA;
+  if (p->tls_def) {
+    sec = SEC_TDATA;
+  }
   u32 align = type_is_complete(&p->tt, t) ? type_align(&p->tt, t) : 1;
   u32 at = obj_define(p->obj, sym, sec, align);
   BufAppend(&p->obj->bytes[sec], p->data.data + start, size);
@@ -1986,12 +2037,30 @@ static void ps_define_bss(Parser *p, u32 sym, TypeId t) {
   }
   u64 size = type_is_complete(&p->tt, t) ? type_size(&p->tt, t) : 0;
   u32 align = type_is_complete(&p->tt, t) ? type_align(&p->tt, t) : 1;
-  u32 at = obj_align(p->obj, SEC_BSS, align);
+  ObjSection sec = p->tls_def ? SEC_TBSS : SEC_BSS;
+  u32 at = obj_align(p->obj, sec, align);
   ObjSym *x = obj_sym(p->obj, sym);
-  x->sec = SEC_BSS + 1;
+  x->sec = (u8)(sec + 1);
   x->value = at;
   x->flags |= SYM_DEFINED;
-  p->obj->bss_size += size ? size : 1;
+  p->obj->zero_size[sec] += size ? size : 1;
+}
+
+// Defines the variable of declaration di as zeros of type t
+static void ps_define_zero(Parser *p, u32 di, TypeId t) {
+  u32 sym = ps_decl_sym(p, di);
+  if (!(ps_decl(p, di)->flags & DF_THREAD)) {
+    ps_define_bss(p, sym, t);
+    return;
+  }
+  if (obj_sym(p->obj, sym)->flags & SYM_DEFINED) {
+    return;
+  }
+  u32 init = ps_tls_init_sym(p, sym);
+  p->tls_def = true;
+  ps_define_bss(p, init, t);
+  p->tls_def = false;
+  ps_tls_descriptor(p, sym, init);
 }
 
 // Starts initializing an automatic object in slot; returns the saved state
@@ -2187,7 +2256,7 @@ static void ps_gen_unit_end(Parser *p) {
     Decl *x = ps_decl(p, td[k]);
     u32 s = ps_decl_sym(p, td[k]);
     if (!(obj_sym(p->obj, s)->flags & SYM_DEFINED)) {
-      ps_define_bss(p, s, x->type);
+      ps_define_zero(p, td[k], x->type);
     }
   }
 }
@@ -5001,15 +5070,24 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
         bool gen_auto = !bad && !is_static && p->emit;
         u32 gsym = 0;
         PsInit saved = {0};
+        bool tls = gen_static && (ps_decl(p, di)->flags & DF_THREAD);
         if (gen_static) {
           gsym = ps_decl_sym(p, di);
+          if (tls) {
+            gsym = ps_tls_init_sym(p, gsym);
+          }
           saved = ps_static_begin(p);
         } else if (gen_auto) {
           saved = ps_auto_begin(p, ps_local_slot(p, di), t);
         }
         bool done = ps_initializer(p, &t, is_static, d.loc);
         if (gen_static) {
+          p->tls_def = tls;
           ps_static_end(p, saved, gsym, t);
+          p->tls_def = false;
+          if (tls && p->errors == 0) {
+            ps_tls_descriptor(p, ps_decl_sym(p, di), gsym);
+          }
         } else if (gen_auto) {
           ps_auto_end(p, saved, t);
         }
@@ -5032,7 +5110,7 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
         }
       } else if (p->obj != NULL && ds->storage != SC_EXTERN) {
         if (p->depth > 0) {
-          ps_define_bss(p, ps_decl_sym(p, di), t);
+          ps_define_zero(p, di, t);
         } else {
           BufAppend(&p->tentatives, &di, sizeof(di));
         }
@@ -7257,6 +7335,357 @@ static u32 ps_gen_va_arg(Parser *p, const Operand *ap, TypeId t) {
 }
 
 // --------------------------------------
+// NEON intrinsics
+//
+// <arm_neon.h> gives the intrinsics as prototypes. A call of one is made
+// here into scalar code over the lanes, which sit in memory like the
+// elements of an array: slow, but each intrinsic is a few lines.
+
+typedef struct {
+  TypeId elem;
+  u32 lanes;
+  u32 esize;
+} PsLanes;
+
+static bool ps_lanes(Parser *p, TypeId t, PsLanes *l) {
+  t = ps_strip(p, t);
+  if (type_kind(&p->tt, t) != TY_VECTOR) {
+    return false;
+  }
+  l->elem = ps_strip(p, type_base(&p->tt, t));
+  l->esize = (u32)type_size(&p->tt, l->elem);
+  l->lanes = l->esize ? (u32)(type_size(&p->tt, t) / l->esize) : 0;
+  return l->lanes > 0;
+}
+
+// Lane i of the vector at addr, as an I64 extended by its signedness, or
+// as its float value
+static u32 ps_lane_get(Parser *p, u32 addr, const PsLanes *l, u32 i) {
+  u32 v = ps_load(p, ps_add_off(p, addr, (i64)i * l->esize), l->elem);
+  if (ps_is_float_ir(ps_irty(p, l->elem))) {
+    return v;
+  }
+  return ps_cvt(p, v, l->elem, T_LONG);
+}
+
+// Stores v, an I64 or a float of the lane's type, in lane i
+static void ps_lane_set(Parser *p, u32 addr, const PsLanes *l, u32 i, u32 v) {
+  if (!ps_is_float_ir(ps_irty(p, l->elem))) {
+    v = ps_cvt(p, v, T_LONG, l->elem);
+  }
+  Operand lv = {.type = l->elem, .kind = OK_LVAL,
+                .val = ps_add_off(p, addr, (i64)i * l->esize)};
+  ps_store(p, &lv, v);
+}
+
+// x when m, an I32 0 or 1, is 1, else y; on I64s
+static u32 ps_select64(Parser *p, u32 m, u32 x, u32 y) {
+  u32 mask = ps_e(p, IR_NEG, IR_I64, 0, ps_e(p, IR_EXT, IR_I64, MW_32, m, 0), 0);
+  u32 d = ps_e(p, IR_AND, IR_I64, 0, ps_e(p, IR_XOR, IR_I64, 0, x, y), mask);
+  return ps_e(p, IR_XOR, IR_I64, 0, y, d);
+}
+
+// v, an I64, clamped to the range of integer type t
+static u32 ps_saturate(Parser *p, u32 v, TypeId t) {
+  u32 bits = ps_bits(p, t);
+  if (bits >= 64) {
+    return v;
+  }
+  i64 lo = ps_signed(p, t) ? -((i64)1 << (bits - 1)) : 0;
+  i64 hi = ps_signed(p, t) ? ((i64)1 << (bits - 1)) - 1 : ((i64)1 << bits) - 1;
+  u32 klo = ps_k(p, IR_I64, (u64)lo), khi = ps_k(p, IR_I64, (u64)hi);
+  v = ps_select64(p, ps_e(p, IR_CMP, IR_I64, IC_SLT, v, klo), klo, v);
+  khi = ps_k(p, IR_I64, (u64)hi);
+  return ps_select64(p, ps_e(p, IR_CMP, IR_I64, IC_SGT, v, khi), khi, v);
+}
+
+// Whether a call is of an intrinsic of <arm_neon.h>
+static bool ps_is_neon(Parser *p, const Operand *fn) {
+  if (fn->decl == 0) {
+    return false;
+  }
+  const Decl *d = ps_decl(p, fn->decl);
+  return d->kind == DK_FUNC && !(d->flags & DF_DEFINED) && pp_loc_in_neon(p->pp, d->loc);
+}
+
+// The constant an intrinsic needs for argument a, such as a lane or a shift
+static bool ps_neon_imm(Parser *p, const Operand *a, i64 *v, u32 loc) {
+  if (!ps_fold_int(p, a, v)) {
+    ps_error(p, loc, "argument to the intrinsic must be a constant integer");
+    return false;
+  }
+  return true;
+}
+
+// Makes the code of a call of NEON intrinsic fn; returns its value
+static u32 ps_gen_neon(Parser *p, const Operand *fn, TypeId ft, const Operand *as, u32 n,
+                       u32 loc) {
+  const u8 *full = ident_name(p->idents, ps_decl(p, fn->decl)->name);
+  // The operation: the name between v and the first _, without a final q
+  char op[24];
+  u32 len = 0;
+  while (full[1 + len] != 0 && full[1 + len] != '_' && len < sizeof(op) - 1) {
+    op[len] = (char)full[1 + len];
+    len++;
+  }
+  if (len > 1 && op[len - 1] == 'q') {
+    len--;
+  }
+  op[len] = 0;
+  const u8 *rest = full + 1 + len;
+  while (*rest != 0 && *rest != '_') {
+    rest++;
+  }
+  bool high = ps_str_prefix((const char *)rest, "_high");
+  const Type *fr = type_rec(&p->tt, ft);
+  TypeId rt = ps_strip(p, fr->base);
+  const u32 *params = (const u32 *)(void *)p->tt.params.data + fr->extra + 1;
+  PsLanes r = {0}, a = {0}, b = {0};
+  bool rv = ps_lanes(p, rt, &r);
+  bool av = n > 0 && ps_lanes(p, params[0], &a);
+  bool bv = n > 1 && ps_lanes(p, params[1], &b);
+  u32 x = n > 0 ? ps_val(p, &as[0]) : 0;
+  u32 y = n > 1 ? ps_val(p, &as[1]) : 0;
+  u32 res = rv || ps_is_mem(p, rt) ? ps_temp(p, rt) : 0;
+  i64 imm = 0;
+  bool fl = (rv && ps_is_float_ir(ps_irty(p, r.elem))) || (av && ps_is_float_ir(ps_irty(p, a.elem)));
+  u32 vsize = rv ? (u32)type_size(&p->tt, rt) : 0;
+
+  // Moving data
+  if (ps_str_is(op, "reinterpret")) {
+    ps_copy(p, res, x, vsize);
+    return res;
+  }
+  if (ps_str_is(op, "ld1") && rv) {
+    ps_copy(p, res, x, vsize);
+    return res;
+  }
+  if (ps_str_is(op, "st1") && bv) {
+    ps_copy(p, x, y, type_size(&p->tt, params[1]));
+    return 0;
+  }
+  if ((ps_str_is(op, "st2") || ps_str_is(op, "st3") || ps_str_is(op, "st4")) && n == 2) {
+    // Interleaved: the struct's vectors in turn, lane by lane
+    u32 k = (u32)(op[2] - '0');
+    TypeId vt;
+    u32 cnt;
+    if (!ps_hfa(p, params[1], &vt, &cnt) || !ps_lanes(p, vt, &b)) {
+      goto unsupported;
+    }
+    u32 vs = (u32)type_size(&p->tt, vt);
+    for (u32 i = 0; i < b.lanes; i++) {
+      for (u32 j = 0; j < k; j++) {
+        u32 v = ps_lane_get(p, ps_add_off(p, y, (i64)j * vs), &b, i);
+        ps_lane_set(p, x, &b, i * k + j, v);
+      }
+    }
+    return 0;
+  }
+  if (ps_str_is(op, "dup") && rv) {
+    u32 v = fl ? ps_cvt(p, x, params[0], r.elem) : ps_cvt(p, x, params[0], T_LONG);
+    for (u32 i = 0; i < r.lanes; i++) {
+      ps_lane_set(p, res, &r, i, v);
+    }
+    return res;
+  }
+  if (ps_str_is(op, "get") && ps_str_prefix((const char *)rest, "_lane") && av) {
+    if (!ps_neon_imm(p, &as[1], &imm, loc)) {
+      return 0;
+    }
+    return ps_load(p, ps_add_off(p, x, imm * a.esize), a.elem);
+  }
+  if (ps_str_is(op, "get") && rv) {
+    // _low and _high: half of the vector
+    ps_copy(p, res, ps_add_off(p, x, high ? vsize : 0), vsize);
+    return res;
+  }
+  if (ps_str_is(op, "set") && rv && n == 3) {
+    if (!ps_neon_imm(p, &as[2], &imm, loc)) {
+      return 0;
+    }
+    ps_copy(p, res, y, vsize);
+    Operand lv = {.type = r.elem, .kind = OK_LVAL, .val = ps_add_off(p, res, imm * r.esize)};
+    ps_store(p, &lv, ps_cvt(p, x, params[0], r.elem));
+    return res;
+  }
+  if (ps_str_is(op, "combine") && rv && av) {
+    u32 half = (u32)type_size(&p->tt, params[0]);
+    ps_copy(p, res, x, half);
+    ps_copy(p, ps_add_off(p, res, half), y, half);
+    return res;
+  }
+  if (ps_str_is(op, "ext") && rv && n == 3) {
+    if (!ps_neon_imm(p, &as[2], &imm, loc)) {
+      return 0;
+    }
+    for (u32 i = 0; i < r.lanes; i++) {
+      u32 j = i + (u32)imm;
+      u32 v = j < r.lanes ? ps_lane_get(p, x, &r, j) : ps_lane_get(p, y, &r, j - r.lanes);
+      ps_lane_set(p, res, &r, i, v);
+    }
+    return res;
+  }
+  if ((ps_str_is(op, "zip1") || ps_str_is(op, "zip2")) && rv) {
+    u32 base = op[3] == '2' ? r.lanes / 2 : 0;
+    for (u32 i = 0; i < r.lanes / 2; i++) {
+      ps_lane_set(p, res, &r, 2 * i, ps_lane_get(p, x, &r, base + i));
+      ps_lane_set(p, res, &r, 2 * i + 1, ps_lane_get(p, y, &r, base + i));
+    }
+    return res;
+  }
+  if (ps_str_is(op, "trn") && av && !rv) {
+    // A pair: the even lanes of both, then the odd ones
+    u32 vs = (u32)type_size(&p->tt, params[0]);
+    for (u32 i = 0; i < a.lanes; i += 2) {
+      ps_lane_set(p, res, &a, i, ps_lane_get(p, x, &a, i));
+      ps_lane_set(p, res, &a, i + 1, ps_lane_get(p, y, &a, i));
+      u32 r1 = ps_add_off(p, res, vs);
+      ps_lane_set(p, r1, &a, i, ps_lane_get(p, x, &a, i + 1));
+      r1 = ps_add_off(p, res, vs);
+      ps_lane_set(p, r1, &a, i + 1, ps_lane_get(p, y, &a, i + 1));
+    }
+    return res;
+  }
+  if (fl) {
+    goto unsupported;
+  }
+
+  // Across the lanes
+  if ((ps_str_is(op, "maxv") || ps_str_is(op, "minv") || ps_str_is(op, "addv")) && av) {
+    u32 acc = ps_lane_get(p, x, &a, 0);
+    u8 c = ps_signed(p, a.elem) ? (op[1] == 'a' ? IC_SGT : IC_SLT)
+                                : (op[1] == 'a' ? IC_UGT : IC_ULT);
+    for (u32 i = 1; i < a.lanes; i++) {
+      u32 v = ps_lane_get(p, x, &a, i);
+      if (op[0] == 'a') {
+        acc = ps_e(p, IR_ADD, IR_I64, 0, acc, v);
+      } else {
+        acc = ps_select64(p, ps_e(p, IR_CMP, IR_I64, c, v, acc), v, acc);
+      }
+    }
+    return ps_cvt(p, acc, T_LONG, rt);
+  }
+
+  // Shifts by a constant, which narrow or widen some
+  bool shift_n = ps_str_prefix((const char *)rest, "_n") &&
+                 (ps_str_prefix(op, "sh") || ps_str_prefix(op, "rsh") || ps_str_prefix(op, "qrsh") ||
+                  ps_str_prefix(op, "qsh"));
+  if (shift_n && rv && av) {
+    if (!ps_neon_imm(p, &as[1], &imm, loc)) {
+      return 0;
+    }
+    bool left = ps_str_is(op, "shl") || ps_str_is(op, "shll");
+    bool round = op[0] == 'r' || (op[0] == 'q' && op[1] == 'r');
+    bool sat = op[0] == 'q';
+    for (u32 i = 0; i < r.lanes; i++) {
+      u32 v = ps_lane_get(p, x, &a, i);
+      if (left) {
+        v = ps_e(p, IR_SHL, IR_I64, 0, v, ps_k(p, IR_I64, (u64)imm));
+      } else {
+        if (round && imm > 0) {
+          v = ps_e(p, IR_ADD, IR_I64, 0, v, ps_k(p, IR_I64, (u64)1 << (imm - 1)));
+        }
+        bool arith = ps_signed(p, a.elem) || a.esize < 8;
+        v = ps_e(p, arith ? IR_ASHR : IR_LSHR, IR_I64, 0, v, ps_k(p, IR_I64, (u64)imm));
+      }
+      if (sat) {
+        v = ps_saturate(p, v, r.elem);
+      }
+      ps_lane_set(p, res, &r, i, v);
+    }
+    return res;
+  }
+
+  // Lane by lane, widening when the result's lanes are wider
+  if (rv && av) {
+    static const struct {
+      const char *name;
+      u8 ir;
+    } ops[] = {{"add", IR_ADD},  {"sub", IR_SUB},  {"mul", IR_MUL},   {"and", IR_AND},
+               {"orr", IR_OR},   {"eor", IR_XOR},  {"addl", IR_ADD},  {"subl", IR_SUB},
+               {"mull", IR_MUL}, {"qadd", IR_ADD}, {"qsub", IR_SUB},  {"mlal", IR_MUL},
+               {"mlsl", IR_MUL}, {"mla", IR_MUL},  {"mls", IR_MUL},   {"max", 0},
+               {"min", 0},       {"ceq", 0},       {"cgt", 0},        {"cge", 0},
+               {"clt", 0},       {"cle", 0},       {"neg", IR_NEG},   {"mvn", IR_NOT},
+               {"abs", 0},       {"qmovun", 0},    {"qmovn", 0},      {"movn", 0},
+               {"movl", 0},      {"qdmulh", 0}};
+    u32 which = UINT32_MAX;
+    for (u32 k = 0; k < LEX_COUNT(ops); k++) {
+      if (ps_str_is(op, ops[k].name)) {
+        which = k;
+        break;
+      }
+    }
+    if (which == UINT32_MAX) {
+      goto unsupported;
+    }
+    const char *name = ops[which].name;
+    bool acc = name[0] == 'm' && name[1] == 'l'; // mla, mls, mlal, mlsl
+    // The operands' lanes: after an accumulator, for the multiply-adds
+    PsLanes la = a, lb = b;
+    u32 ox = x, oy = y;
+    u32 z = 0;
+    if (acc) {
+      if (n < 3 || !ps_lanes(p, params[1], &la) || !ps_lanes(p, params[2], &lb)) {
+        goto unsupported;
+      }
+      ox = y;
+      oy = ps_val(p, &as[2]);
+      z = x;
+    }
+    bool unary = ps_str_is(name, "neg") || ps_str_is(name, "mvn") || ps_str_is(name, "abs") ||
+                 ps_str_prefix(name, "qmov") || ps_str_prefix(name, "mov");
+    bool sg = ps_signed(p, la.elem);
+    for (u32 i = 0; i < r.lanes; i++) {
+      u32 u = ps_lane_get(p, ox, &la, i);
+      u32 w = unary ? 0 : ps_lane_get(p, oy, bv || acc ? &lb : &la, i);
+      u32 v;
+      if (ps_str_is(name, "qdmulh")) {
+        // The high half of twice the product, saturated
+        v = ps_e(p, IR_SHL, IR_I64, 0, ps_e(p, IR_MUL, IR_I64, 0, u, w), ps_k(p, IR_I64, 1));
+        v = ps_e(p, IR_ASHR, IR_I64, 0, v, ps_k(p, IR_I64, la.esize * 8));
+      } else if (ops[which].ir != 0 && !unary) {
+        v = ps_e(p, ops[which].ir, IR_I64, 0, u, w);
+      } else if (ps_str_is(name, "neg") || ps_str_is(name, "mvn")) {
+        v = ps_e(p, ops[which].ir, IR_I64, 0, u, 0);
+      } else if (ps_str_is(name, "abs")) {
+        v = ps_select64(p, ps_e(p, IR_CMP, IR_I64, IC_SLT, u, ps_k(p, IR_I64, 0)),
+                        ps_e(p, IR_NEG, IR_I64, 0, u, 0), u);
+      } else if (unary) {
+        v = u; // the moves: narrowed or widened by the store
+      } else if (ps_str_is(name, "max") || ps_str_is(name, "min")) {
+        u8 c = name[1] == 'a' ? (sg ? IC_SGT : IC_UGT) : (sg ? IC_SLT : IC_ULT);
+        v = ps_select64(p, ps_e(p, IR_CMP, IR_I64, c, u, w), u, w);
+      } else {
+        // The comparisons: all ones when true
+        u8 c = ps_str_is(name, "ceq")   ? IC_EQ
+               : ps_str_is(name, "cgt") ? (sg ? IC_SGT : IC_UGT)
+               : ps_str_is(name, "cge") ? (sg ? IC_SGE : IC_UGE)
+               : ps_str_is(name, "clt") ? (sg ? IC_SLT : IC_ULT)
+                                        : (sg ? IC_SLE : IC_ULE);
+        u32 m = ps_e(p, IR_EXT, IR_I64, MW_32, ps_e(p, IR_CMP, IR_I64, c, u, w), 0);
+        v = ps_e(p, IR_NEG, IR_I64, 0, m, 0);
+      }
+      if (acc) {
+        u32 base = ps_lane_get(p, z, &r, i);
+        v = ps_e(p, name[2] == 'a' ? IR_ADD : IR_SUB, IR_I64, 0, base, v);
+      }
+      if (name[0] == 'q') {
+        v = ps_saturate(p, v, r.elem);
+      }
+      ps_lane_set(p, res, &r, i, v);
+    }
+    return res;
+  }
+unsupported: {
+  char what[96];
+  snprintf(what, sizeof(what), "the intrinsic '%s'", (const char *)full);
+  ps_unsupported(p, loc, what);
+  return 0;
+}
+}
+
+// --------------------------------------
 // Primary expressions
 
 static void ps_unary(Parser *p, Operand *op);
@@ -8209,6 +8638,12 @@ static void ps_call(Parser *p, Operand *op) {
   if (p->emit && fr != NULL) {
     if (builtin != 0) {
       val = ps_gen_builtin(p, &fn, builtin, pairs, n, lp);
+    } else if (ps_is_neon(p, &fn)) {
+      u64 at = p->call_args.len;
+      for (u32 i = 0; i < n; i++) {
+        BufAppend(&p->call_args, &pairs[2 * i + 1], sizeof(Operand));
+      }
+      val = ps_gen_neon(p, &fn, ft, (const Operand *)(void *)(p->call_args.data + at), n, lp);
     } else {
       // The arguments again, in a buffer the call's own does not overwrite
       u64 at = p->call_args.len;
@@ -11036,6 +11471,8 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
     obj_reset(p->obj);
   }
   p->emit = p->gen_fn = false;
+  p->tlv_boot = 0;
+  p->tls_def = false;
   memset(&p->init, 0, sizeof(p->init));
   p->brk = p->cont = 0;
   Decl none = {0};

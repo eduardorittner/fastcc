@@ -1985,6 +1985,18 @@ static u32 pp_try_path(PP *pp, const char *dir, const char *name, u32 len) {
   return pp_file_get(pp, path, NULL);
 }
 
+// Whether loc is in fastcc's own <arm_neon.h>, whose functions are the
+// NEON intrinsics
+static bool pp_loc_in_neon(PP *pp, u32 loc) {
+  if (loc == LEX_NONE || PP_COUNT(pp->insts, PPInst) == 0) {
+    return false;
+  }
+  const char *path = pp_file(pp, pp_inst(pp, pp_inst_of(pp, loc))->file)->path;
+  static const char want[] = PP_BUILTIN_DIR "/arm_neon.h";
+  u64 n = strlen(path);
+  return n == sizeof(want) - 1 && memcmp(path, want, n) == 0;
+}
+
 static u32 pp_try_dir(PP *pp, const PPDir *d, const char *name, u32 len) {
   if (d->kind == PP_DIR_BUILTIN) {
     for (u32 i = 0; i < PP_HEADER_COUNT; i++) {

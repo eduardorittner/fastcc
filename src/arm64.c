@@ -194,10 +194,17 @@ static const u32 A64_LDUR[4] = {0x38400000u, 0x78400000u, 0xB8400000u, 0xF840000
 static const u32 A64_LDURS[4] = {0x38800000u, 0x78800000u, 0xB8800000u, 0xF8400000u};
 static const u32 A64_STUR[4] = {0x38000000u, 0x78000000u, 0xB8000000u, 0xF8000000u};
 // Floating point, for 4 and 8 bytes: index 2 and 3
-static const u32 A64_FLDR[4] = {0, 0, 0xBD400000u, 0xFD400000u};
-static const u32 A64_FSTR[4] = {0, 0, 0xBD000000u, 0xFD000000u};
-static const u32 A64_FLDUR[4] = {0, 0, 0xBC400000u, 0xFC400000u};
-static const u32 A64_FSTUR[4] = {0, 0, 0xBC000000u, 0xFC000000u};
+// s, d and q registers
+static const u32 A64_FLDR[5] = {0, 0, 0xBD400000u, 0xFD400000u, 0x3DC00000u};
+static const u32 A64_FSTR[5] = {0, 0, 0xBD000000u, 0xFD000000u, 0x3D800000u};
+static const u32 A64_FLDUR[5] = {0, 0, 0xBC400000u, 0xFC400000u, 0x3CC00000u};
+static const u32 A64_FSTUR[5] = {0, 0, 0xBC000000u, 0xFC000000u, 0x3C800000u};
+
+// The log2 of an element of a floating-point or vector aggregate: 4, 8 or
+// 16 bytes
+static inline u32 a64_elem_lg(u32 size) {
+  return size == 16 ? 4 : size == 8 ? 3 : 2;
+}
 
 typedef enum { MEM_LD, MEM_LDS, MEM_ST, MEM_FLD, MEM_FST } A64Mem;
 
@@ -512,7 +519,7 @@ static void a64_call_args(A64 *a, const IrFunc *f, const u32 *e, u32 n, bool sta
       u32 count = high, size = aux;
       a64_get(a, X9, v);
       for (u32 i = 0; i < count; i++) {
-        a64_mem(a, MEM_FLD, size == 8 ? 3 : 2, reg + i, X9, (i64)(i * size));
+        a64_mem(a, MEM_FLD, a64_elem_lg(size), reg + i, X9, (i64)(i * size));
       }
       break;
     }
@@ -581,7 +588,7 @@ static void a64_call(A64 *a, const IrFunc *f, u32 i, const IrInst *x) {
     u32 count = IR_LOC_HIGH(ret[0]), size = ret[1];
     a64_get(a, X9, ret[2]);
     for (u32 k = 0; k < count; k++) {
-      a64_mem(a, MEM_FST, size == 8 ? 3 : 2, k, X9, (i64)(k * size));
+      a64_mem(a, MEM_FST, a64_elem_lg(size), k, X9, (i64)(k * size));
     }
     break;
   }
@@ -622,7 +629,7 @@ static void a64_ret(A64 *a, const IrFunc *f, const IrInst *x) {
       u32 count = IR_LOC_HIGH(e[0]);
       a64_get(a, X9, v);
       for (u32 k = 0; k < count; k++) {
-        a64_mem(a, MEM_FLD, e[1] == 8 ? 3 : 2, k, X9, (i64)(k * e[1]));
+        a64_mem(a, MEM_FLD, a64_elem_lg(e[1]), k, X9, (i64)(k * e[1]));
       }
       break;
     }
@@ -675,7 +682,7 @@ static void a64_arg(A64 *a, u32 i, const IrInst *x) {
     u32 count = high, size = x->flags;
     a64_get(a, X9, x->b);
     for (u32 k = 0; k < count; k++) {
-      a64_mem(a, MEM_FST, size == 8 ? 3 : 2, reg + k, X9, (i64)(k * size));
+      a64_mem(a, MEM_FST, a64_elem_lg(size), reg + k, X9, (i64)(k * size));
     }
     a64_consume(a, x->b);
     break;
@@ -1145,6 +1152,18 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
     case IR_FRAME:
       a64_mov(a, X9, FP);
       a64_set(a, i, X9);
+      break;
+    case IR_TLS:
+      // The descriptor's address, through the linker's table; its first
+      // word is a function giving the variable's address in x0, keeping
+      // every other register but x30
+      a64_reloc(a, x->a, 0, RL_TLV_PAGE21);
+      a64_put(a, 0x90000000u | X0); // adrp x0
+      a64_reloc(a, x->a, 0, RL_TLV_PAGEOFF12);
+      a64_put(a, 0xF9400000u | (X0 << 5) | X0); // ldr x0, [x0, #off]
+      a64_mem(a, MEM_LD, 3, X16, X0, 0);
+      a64_put(a, 0xD63F0000u | (X16 << 5)); // blr x16
+      a64_set(a, i, X0);
       break;
     case IR_RETADDR:
       a64_mem(a, MEM_LD, 3, X9, FP, 8);

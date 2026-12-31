@@ -30,6 +30,9 @@ enum {
   N_WEAK_REF = 0x40,
   N_WEAK_DEF = 0x80,
   S_ZEROFILL = 0x1,
+  S_THREAD_LOCAL_REGULAR = 0x11,
+  S_THREAD_LOCAL_ZEROFILL = 0x12,
+  S_THREAD_LOCAL_VARIABLES = 0x13,
   S_ATTR_PURE_INSTRUCTIONS = (int)0x80000000u,
   S_ATTR_SOME_INSTRUCTIONS = 0x400,
   S_ATTR_DEBUG = 0x02000000,
@@ -39,6 +42,8 @@ enum {
   R_PAGEOFF12 = 4,
   R_GOT_PAGE21 = 5,
   R_GOT_PAGEOFF12 = 6,
+  R_TLVP_PAGE21 = 8,
+  R_TLVP_PAGEOFF12 = 9,
   R_ADDEND = 10,
 };
 
@@ -53,7 +58,10 @@ static const MachoSectInfo MACHO_SECTS[SEC_COUNT] = {
     [SEC_CSTRING] = {"__cstring", "__TEXT", 0x2},
     [SEC_DATA] = {"__data", "__DATA", 0},
     [SEC_DCONST] = {"__const", "__DATA", 0},
+    [SEC_TVARS] = {"__thread_vars", "__DATA", S_THREAD_LOCAL_VARIABLES},
+    [SEC_TDATA] = {"__thread_data", "__DATA", S_THREAD_LOCAL_REGULAR},
     [SEC_BSS] = {"__bss", "__DATA", S_ZEROFILL},
+    [SEC_TBSS] = {"__thread_bss", "__DATA", S_THREAD_LOCAL_ZEROFILL},
 };
 
 static void macho_u32(Buf *b, u32 v) {
@@ -94,7 +102,7 @@ static void macho_write(Obj *o, Buf *out) {
   u32 order[SEC_COUNT + 1];
   u32 nsect = 0;
   for (u32 s = 0; s < SEC_COUNT; s++) {
-    u64 size = s == SEC_BSS ? o->bss_size : o->bytes[s].len;
+    u64 size = obj_size(o, s);
     if (size > 0) {
       order[nsect++] = s;
       ord[s] = nsect;
@@ -112,7 +120,7 @@ static void macho_write(Obj *o, Buf *out) {
   for (u32 k = 0; k < nsect; k++) {
     u32 s = order[k];
     align[s] = s == UNWIND ? 8 : o->align[s];
-    size[s] = s == UNWIND ? (u64)nunwind * 32 : s == SEC_BSS ? o->bss_size : o->bytes[s].len;
+    size[s] = s == UNWIND ? (u64)nunwind * 32 : obj_size(o, s);
     at = (at + align[s] - 1) & ~(u64)(align[s] - 1);
     addr[s] = at;
     at += size[s];
@@ -177,7 +185,7 @@ static void macho_write(Obj *o, Buf *out) {
   u64 file_off[SEC_COUNT + 1] = {0};
   for (u32 k = 0; k < nsect; k++) {
     u32 s = order[k];
-    if (s == SEC_BSS) {
+    if (s != UNWIND && obj_zerofill(s)) {
       continue;
     }
     off = (off + align[s] - 1) & ~(u64)(align[s] - 1);
@@ -280,7 +288,7 @@ static void macho_write(Obj *o, Buf *out) {
   // Section contents
   for (u32 k = 0; k < nsect; k++) {
     u32 s = order[k];
-    if (s == SEC_BSS) {
+    if (s != UNWIND && obj_zerofill(s)) {
       continue;
     }
     while (out->len < file_off[s]) {
@@ -313,7 +321,7 @@ static void macho_write(Obj *o, Buf *out) {
       }
     }
   }
-  while (out->len < reloc_off[order[0]] && nsect > 0) {
+  while (nsect > 0 && out->len < reloc_off[order[0]]) {
     BufAppend(out, "", 1);
   }
   while (out->len & 7) {
@@ -335,9 +343,12 @@ static void macho_write(Obj *o, Buf *out) {
       u32 sym = index[r[i].sym] - 1;
       static const u8 types[] = {[RL_BRANCH26] = R_BRANCH26, [RL_PAGE21] = R_PAGE21,
                                  [RL_PAGEOFF12] = R_PAGEOFF12, [RL_GOT_PAGE21] = R_GOT_PAGE21,
-                                 [RL_GOT_PAGEOFF12] = R_GOT_PAGEOFF12, [RL_ABS64] = R_UNSIGNED};
+                                 [RL_GOT_PAGEOFF12] = R_GOT_PAGEOFF12, [RL_ABS64] = R_UNSIGNED,
+                                 [RL_TLV_PAGE21] = R_TLVP_PAGE21,
+                                 [RL_TLV_PAGEOFF12] = R_TLVP_PAGEOFF12};
       u8 kind = r[i].kind;
-      bool pcrel = kind == RL_BRANCH26 || kind == RL_PAGE21 || kind == RL_GOT_PAGE21;
+      bool pcrel = kind == RL_BRANCH26 || kind == RL_PAGE21 || kind == RL_GOT_PAGE21 ||
+                   kind == RL_TLV_PAGE21;
       if (r[i].addend != 0 && kind != RL_ABS64) {
         macho_reloc(out, (i32)r[i].offset, (u32)r[i].addend & 0xFFFFFF, false, 2, false, R_ADDEND);
       }
