@@ -117,6 +117,7 @@ enum {
   PS_DECL_EXTDEF = 1 << 0, // one without inline, or with extern: an external
                            // definition
   PS_DECL_WEAK = 1 << 1,
+  PS_DECL_USED = 1 << 2, // the used attribute
 };
 
 typedef struct {
@@ -156,6 +157,7 @@ enum {
   AT_MAY_ALIAS = 1 << 7,
   AT_ANY = 1 << 8, // any attribute at all
   AT_GNU_INLINE = 1 << 9,
+  AT_USED = 1 << 10, // kept in the object though nothing refers to it
 };
 
 typedef struct {
@@ -289,6 +291,7 @@ typedef struct {
   Buf cases;   // i64 pairs of case ranges, for switches
   Buf switches; // SwitchCtx
   Buf strings;  // string literal bytes, scratch
+  Buf str_parts; // const u8 *: the spellings of a literal's pieces, scratch
   Buf scratch;  // literal decoding
 
   // The function being parsed
@@ -345,6 +348,8 @@ typedef struct {
   Buf case_blocks; // u32 per case range: its block
   Buf asm_label;  // the asm label of the declarator being declared
   u32 tlv_boot;   // the symbol of the runtime's thread-local setup, or 0
+  u32 rt_syms[12]; // the runtime's 128-bit integer functions' symbols, plus
+                   // 1, or 0
   bool tls_def;   // the static object being defined is a thread-local's
   PsInit init;
   u32 brk, cont;  // where break and continue go
@@ -927,8 +932,6 @@ static u8 ps_irty(Parser *p, TypeId t) {
   case TY_ULONG:
   case TY_LLONG:
   case TY_ULLONG:
-  case TY_INT128:
-  case TY_UINT128:
     return IR_I64;
   case TY_BOOL:
   case TY_CHAR:
@@ -953,9 +956,23 @@ static u8 ps_irty(Parser *p, TypeId t) {
 
 // Whether a value of type t is held in memory and handled by its address
 static bool ps_is_mem(Parser *p, TypeId t) {
-  u8 k = type_kind(&p->tt, ps_strip(p, t));
+  t = ps_strip(p, t);
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ENUM) {
+    k = type_int_kind(&p->tt, t);
+  }
   return k == TY_STRUCT || k == TY_UNION || k == TY_ARRAY || k == TY_COMPLEX ||
-         k == TY_VECTOR;
+         k == TY_VECTOR || k == TY_INT128 || k == TY_UINT128;
+}
+
+// Whether t is __int128 or unsigned __int128
+static bool ps_is_i128(Parser *p, TypeId t) {
+  t = ps_strip(p, t);
+  u8 k = type_kind(&p->tt, t);
+  if (k == TY_ENUM) {
+    k = type_int_kind(&p->tt, t);
+  }
+  return k == TY_INT128 || k == TY_UINT128;
 }
 
 static bool ps_is_float_ir(u8 ty) {
@@ -1133,6 +1150,250 @@ static u32 ps_addr(Parser *p, const Operand *op) {
 }
 
 // The value of an rvalue operand
+// --------------------------------------
+// 128-bit integers
+//
+// An __int128 value is held in memory, like an aggregate: its value is the
+// address of 16 bytes, the low half first. Its operators are made from
+// 64-bit ones, and from the runtime's functions for division and for
+// conversions to and from floating point.
+
+static u32 ps_cvt(Parser *p, u32 v, TypeId from, TypeId to);
+static u32 ps_gen_call(Parser *p, u32 callee, TypeId ft, const Operand *args, u32 n);
+static u32 ps_select64(Parser *p, u32 m, u32 x, u32 y);
+
+static u32 ps_i128_lo(Parser *p, u32 a) {
+  return ps_e(p, IR_LOAD, IR_I64, MW_64, a, 0);
+}
+
+static u32 ps_i128_hi(Parser *p, u32 a) {
+  return ps_e(p, IR_LOAD, IR_I64, MW_64, ps_add_off(p, a, 8), 0);
+}
+
+static u32 ps_i128_make(Parser *p, u32 lo, u32 hi) {
+  u32 t = ps_temp(p, T_INT128);
+  ps_e(p, IR_STORE, IR_VOID, MW_64, t, lo);
+  ps_e(p, IR_STORE, IR_VOID, MW_64, ps_add_off(p, t, 8), hi);
+  return t;
+}
+
+// The runtime's functions, by their symbol names
+enum {
+  PS_RT_DIVTI3,
+  PS_RT_UDIVTI3,
+  PS_RT_MODTI3,
+  PS_RT_UMODTI3,
+  PS_RT_FLOATTIDF,
+  PS_RT_FLOATUNTIDF,
+  PS_RT_FLOATTISF,
+  PS_RT_FLOATUNTISF,
+  PS_RT_FIXDFTI,
+  PS_RT_FIXUNSDFTI,
+  PS_RT_FIXSFTI,
+  PS_RT_FIXUNSSFTI,
+  PS_RT_COUNT
+};
+
+#define PS_RT_NAME(s) {s, sizeof(s) - 1}
+static const struct {
+  const char *name;
+  u32 len;
+} PS_RT_NAMES[PS_RT_COUNT] = {
+    PS_RT_NAME("___divti3"),    PS_RT_NAME("___udivti3"),    PS_RT_NAME("___modti3"),
+    PS_RT_NAME("___umodti3"),   PS_RT_NAME("___floattidf"),  PS_RT_NAME("___floatuntidf"),
+    PS_RT_NAME("___floattisf"), PS_RT_NAME("___floatuntisf"), PS_RT_NAME("___fixdfti"),
+    PS_RT_NAME("___fixunsdfti"), PS_RT_NAME("___fixsfti"),   PS_RT_NAME("___fixunssfti"),
+};
+#undef PS_RT_NAME
+_Static_assert(PS_RT_COUNT == sizeof(((Parser *)0)->rt_syms) / sizeof(u32),
+               "a symbol for each runtime function");
+
+// Calls runtime function f with the values v of the types pt; returns its
+// result, of type ret
+static u32 ps_rt_call(Parser *p, u32 f, TypeId ret, const TypeId *pt, const u32 *v, u32 n) {
+  if (p->rt_syms[f] == 0) {
+    p->rt_syms[f] = obj_sym_new(p->obj, PS_RT_NAMES[f].name, PS_RT_NAMES[f].len, SYM_EXTERN) + 1;
+  }
+  Operand args[2];
+  for (u32 i = 0; i < n; i++) {
+    memset(&args[i], 0, sizeof(args[i]));
+    args[i].kind = OK_RVAL;
+    args[i].type = pt[i];
+    args[i].val = v[i];
+  }
+  TypeId ft = type_func(&p->tt, ret, pt, n, true, false);
+  u32 callee = ps_e(p, IR_SYM, IR_I64, 0, p->rt_syms[f] - 1, 0);
+  return ps_gen_call(p, callee, ft, args, n);
+}
+
+// A 128-bit value made from v, a value of integer or pointer type from
+static u32 ps_i128_from(Parser *p, u32 v, TypeId from) {
+  bool fs = type_is_integer(&p->tt, from) && ps_signed(p, from);
+  u32 x = ps_cvt(p, v, from, fs ? T_LONG : T_ULONG);
+  u32 hi = fs ? ps_e(p, IR_ASHR, IR_I64, 0, x, ps_k(p, IR_I64, 63)) : ps_k(p, IR_I64, 0);
+  return ps_i128_make(p, x, hi);
+}
+
+// A constant: its 64-bit value sign-extended, as the folder keeps it
+static u32 ps_i128_const(Parser *p, u64 v) {
+  u64 hi = (i64)v < 0 ? UINT64_MAX : 0;
+  return ps_i128_make(p, ps_k(p, IR_I64, v), ps_k(p, IR_I64, hi));
+}
+
+// Whether a 128-bit value is not zero, as an I32
+static u32 ps_i128_truth(Parser *p, u32 v) {
+  u32 o = ps_e(p, IR_OR, IR_I64, 0, ps_i128_lo(p, v), ps_i128_hi(p, v));
+  return ps_e(p, IR_CMP, IR_I64, IC_NE, o, ps_k(p, IR_I64, 0));
+}
+
+// Converts v from type from to type to, one of them 128-bit
+static u32 ps_i128_cvt(Parser *p, u32 v, TypeId from, TypeId to) {
+  bool fw = ps_is_i128(p, from), tw = ps_is_i128(p, to);
+  if (fw && tw) {
+    return v;
+  }
+  if (tw) {
+    u8 fi = ps_irty(p, from);
+    if (fi == IR_F64 || fi == IR_F32) {
+      bool sg = ps_signed(p, to);
+      u32 f = fi == IR_F64 ? (sg ? PS_RT_FIXDFTI : PS_RT_FIXUNSDFTI)
+                           : (sg ? PS_RT_FIXSFTI : PS_RT_FIXUNSSFTI);
+      TypeId pt = fi == IR_F64 ? T_DOUBLE : T_FLOAT;
+      return ps_rt_call(p, f, sg ? T_INT128 : T_UINT128, &pt, &v, 1);
+    }
+    return ps_i128_from(p, v, from);
+  }
+  u8 ti = ps_irty(p, to);
+  if (type_is_integer(&p->tt, to) && type_int_kind(&p->tt, to) == TY_BOOL) {
+    return ps_i128_truth(p, v);
+  }
+  if (ti == IR_F64 || ti == IR_F32) {
+    bool sg = ps_signed(p, from);
+    u32 f = ti == IR_F64 ? (sg ? PS_RT_FLOATTIDF : PS_RT_FLOATUNTIDF)
+                         : (sg ? PS_RT_FLOATTISF : PS_RT_FLOATUNTISF);
+    TypeId pt = sg ? T_INT128 : T_UINT128;
+    return ps_rt_call(p, f, ti == IR_F64 ? T_DOUBLE : T_FLOAT, &pt, &v, 1);
+  }
+  if (ti == IR_VOID) {
+    return 0;
+  }
+  return ps_cvt(p, ps_i128_lo(p, v), ps_signed(p, from) ? T_LONG : T_ULONG, to);
+}
+
+// A comparison of 128-bit values, as an I32
+static u32 ps_i128_cmp(Parser *p, u8 cc, u32 x, u32 y) {
+  u32 al = ps_i128_lo(p, x), ah = ps_i128_hi(p, x);
+  u32 bl = ps_i128_lo(p, y), bh = ps_i128_hi(p, y);
+  if (cc == IC_EQ || cc == IC_NE) {
+    u32 d = ps_e(p, IR_OR, IR_I64, 0, ps_e(p, IR_XOR, IR_I64, 0, al, bl),
+                 ps_e(p, IR_XOR, IR_I64, 0, ah, bh));
+    return ps_e(p, IR_CMP, IR_I64, cc, d, ps_k(p, IR_I64, 0));
+  }
+  // The high halves decide, unless they are equal
+  u8 strict, low;
+  switch (cc) {
+  case IC_SLT:
+  case IC_SLE:
+    strict = IC_SLT;
+    low = cc == IC_SLT ? IC_ULT : IC_ULE;
+    break;
+  case IC_SGT:
+  case IC_SGE:
+    strict = IC_SGT;
+    low = cc == IC_SGT ? IC_UGT : IC_UGE;
+    break;
+  case IC_ULT:
+  case IC_ULE:
+    strict = IC_ULT;
+    low = cc;
+    break;
+  default:
+    strict = IC_UGT;
+    low = cc;
+    break;
+  }
+  u32 hs = ps_e(p, IR_CMP, IR_I64, strict, ah, bh);
+  u32 he = ps_e(p, IR_CMP, IR_I64, IC_EQ, ah, bh);
+  u32 lc = ps_e(p, IR_CMP, IR_I64, low, al, bl);
+  return ps_e(p, IR_OR, IR_I32, 0, hs, ps_e(p, IR_AND, IR_I32, 0, he, lc));
+}
+
+// x shifted by n, an I64 below 128
+static u32 ps_i128_shift(Parser *p, u8 k, u32 x, u32 n, bool sg) {
+  u32 l = ps_i128_lo(p, x), h = ps_i128_hi(p, x);
+  u32 s = ps_e(p, IR_AND, IR_I64, 0, n, ps_k(p, IR_I64, 63));
+  u32 inv = ps_e(p, IR_SUB, IR_I64, 0, ps_k(p, IR_I64, 63), s);
+  u32 big = ps_e(p, IR_CMP, IR_I64, IC_NE, ps_e(p, IR_AND, IR_I64, 0, n, ps_k(p, IR_I64, 64)),
+                 ps_k(p, IR_I64, 0));
+  u32 one = ps_k(p, IR_I64, 1);
+  if (k == TOK_SHL) {
+    // The bits that cross into the high half, in two steps: s may be 0
+    u32 cross = ps_e(p, IR_LSHR, IR_I64, 0, ps_e(p, IR_LSHR, IR_I64, 0, l, one), inv);
+    u32 tl = ps_e(p, IR_SHL, IR_I64, 0, l, s);
+    u32 th = ps_e(p, IR_OR, IR_I64, 0, ps_e(p, IR_SHL, IR_I64, 0, h, s), cross);
+    return ps_i128_make(p, ps_select64(p, big, ps_k(p, IR_I64, 0), tl), ps_select64(p, big, tl, th));
+  }
+  u32 cross = ps_e(p, IR_SHL, IR_I64, 0, ps_e(p, IR_SHL, IR_I64, 0, h, one), inv);
+  u32 tl = ps_e(p, IR_OR, IR_I64, 0, ps_e(p, IR_LSHR, IR_I64, 0, l, s), cross);
+  u32 th = ps_e(p, sg ? IR_ASHR : IR_LSHR, IR_I64, 0, h, s);
+  u32 fill = sg ? ps_e(p, IR_ASHR, IR_I64, 0, h, ps_k(p, IR_I64, 63)) : ps_k(p, IR_I64, 0);
+  return ps_i128_make(p, ps_select64(p, big, th, tl), ps_select64(p, big, fill, th));
+}
+
+// An arithmetic or bitwise operator on 128-bit values
+static u32 ps_i128_binary(Parser *p, u8 k, u32 x, u32 y, bool sg) {
+  if (k == TOK_SLASH || k == TOK_PERCENT) {
+    u32 f = k == TOK_SLASH ? (sg ? PS_RT_DIVTI3 : PS_RT_UDIVTI3) : (sg ? PS_RT_MODTI3 : PS_RT_UMODTI3);
+    TypeId t = sg ? T_INT128 : T_UINT128;
+    TypeId pt[2] = {t, t};
+    u32 v[2] = {x, y};
+    return ps_rt_call(p, f, t, pt, v, 2);
+  }
+  u32 al = ps_i128_lo(p, x), ah = ps_i128_hi(p, x);
+  u32 bl = ps_i128_lo(p, y), bh = ps_i128_hi(p, y);
+  u32 lo, hi;
+  switch (k) {
+  case TOK_PLUS: {
+    lo = ps_e(p, IR_ADD, IR_I64, 0, al, bl);
+    u32 c = ps_e(p, IR_EXT, IR_I64, MW_32, ps_e(p, IR_CMP, IR_I64, IC_ULT, lo, al), 0);
+    hi = ps_e(p, IR_ADD, IR_I64, 0, ps_e(p, IR_ADD, IR_I64, 0, ah, bh), c);
+    break;
+  }
+  case TOK_MINUS: {
+    lo = ps_e(p, IR_SUB, IR_I64, 0, al, bl);
+    u32 b = ps_e(p, IR_EXT, IR_I64, MW_32, ps_e(p, IR_CMP, IR_I64, IC_ULT, al, bl), 0);
+    hi = ps_e(p, IR_SUB, IR_I64, 0, ps_e(p, IR_SUB, IR_I64, 0, ah, bh), b);
+    break;
+  }
+  case TOK_STAR: {
+    lo = ps_e(p, IR_MUL, IR_I64, 0, al, bl);
+    hi = ps_e(p, IR_UMULH, IR_I64, 0, al, bl);
+    hi = ps_e(p, IR_ADD, IR_I64, 0, hi, ps_e(p, IR_MUL, IR_I64, 0, al, bh));
+    hi = ps_e(p, IR_ADD, IR_I64, 0, hi, ps_e(p, IR_MUL, IR_I64, 0, ah, bl));
+    break;
+  }
+  default: {
+    u8 op = k == TOK_AMP ? IR_AND : k == TOK_CARET ? IR_XOR : IR_OR;
+    lo = ps_e(p, op, IR_I64, 0, al, bl);
+    hi = ps_e(p, op, IR_I64, 0, ah, bh);
+    break;
+  }
+  }
+  return ps_i128_make(p, lo, hi);
+}
+
+// -x and ~x
+static u32 ps_i128_unary(Parser *p, u8 k, u32 x) {
+  if (k == TOK_MINUS) {
+    return ps_i128_binary(p, TOK_MINUS, ps_i128_const(p, 0), x, true);
+  }
+  if (k == TOK_TILDE) {
+    return ps_i128_make(p, ps_e(p, IR_NOT, IR_I64, 0, ps_i128_lo(p, x), 0),
+                        ps_e(p, IR_NOT, IR_I64, 0, ps_i128_hi(p, x), 0));
+  }
+  return x;
+}
+
 static u32 ps_val(Parser *p, const Operand *op) {
   if (!p->emit) {
     return 0;
@@ -1149,11 +1410,19 @@ static u32 ps_val(Parser *p, const Operand *op) {
       memcpy(&b, &f, 4);
       return ps_k(p, IR_F32, b);
     }
+    if (ps_is_i128(p, op->type)) {
+      return ps_i128_const(p, op->v.u);
+    }
     if (ty == IR_VOID) {
       return 0;
     }
     return ps_k(p, ty, op->v.u);
   case OK_ADDR:
+    if (ps_is_i128(p, op->type)) {
+      // An address cast to a 128-bit integer
+      u32 a = op->sym == 0 ? ps_k(p, IR_I64, op->v.u) : ps_sym_addr(p, op->sym, op->v.i);
+      return ps_i128_make(p, a, ps_k(p, IR_I64, 0));
+    }
     if (op->sym == 0) {
       return ps_k(p, ty == IR_I32 ? IR_I32 : IR_I64, op->v.u);
     }
@@ -1179,6 +1448,9 @@ static u32 ps_cvt(Parser *p, u32 v, TypeId from, TypeId to) {
   to = ps_strip(p, to);
   if (from == to) {
     return v;
+  }
+  if (ps_is_i128(p, from) || ps_is_i128(p, to)) {
+    return ps_i128_cvt(p, v, from, to);
   }
   u8 fi = ps_irty(p, from), ti = ps_irty(p, to);
   if (ti == IR_VOID) {
@@ -1333,6 +1605,9 @@ static u32 ps_truth_val(Parser *p, const Operand *op) {
   }
   u8 ty = ps_irty(p, op->type);
   u32 v = ps_val(p, op);
+  if (ps_is_i128(p, op->type)) {
+    return ps_i128_truth(p, v);
+  }
   if (ty == IR_F64) {
     return ps_e(p, IR_FCMP, ty, IC_NE, v, ps_k_f64(p, 0));
   }
@@ -1425,6 +1700,9 @@ static u32 ps_gen_binary(Parser *p, u8 k, const Operand *a, const Operand *b, Ty
     if (!pa && !pb) {
       TypeId ct = type_common(&p->tt, ta, tb);
       u32 x = ps_cvt(p, ps_val(p, a), ta, ct), y = ps_cvt(p, ps_val(p, b), tb, ct);
+      if (ps_is_i128(p, ct)) {
+        return ps_i128_cmp(p, ps_cond_code(k, ps_signed(p, ct)), x, y);
+      }
       u8 ty = ps_irty(p, ct);
       if (ps_is_float_ir(ty)) {
         return ps_e(p, IR_FCMP, ty, ps_cond_code(k, true), x, y);
@@ -1461,8 +1739,15 @@ static u32 ps_gen_binary(Parser *p, u8 k, const Operand *a, const Operand *b, Ty
   TypeId ct = ps_strip(p, rt);
   u8 ty = ps_irty(p, ct);
   u32 x = ps_cvt(p, ps_val(p, a), ta, ct);
-  u32 y = ps_cvt(p, ps_val(p, b), tb, ct);
   bool sg = ps_signed(p, ct);
+  if (ps_is_i128(p, ct)) {
+    if (k == TOK_SHL || k == TOK_SHR) {
+      u32 n = ps_cvt(p, ps_val(p, b), tb, T_ULONG);
+      return ps_i128_shift(p, k, x, n, sg);
+    }
+    return ps_i128_binary(p, k, x, ps_cvt(p, ps_val(p, b), tb, ct), sg);
+  }
+  u32 y = ps_cvt(p, ps_val(p, b), tb, ct);
   if (ps_is_float_ir(ty)) {
     u8 op = k == TOK_PLUS ? IR_FADD : k == TOK_MINUS ? IR_FSUB : k == TOK_STAR ? IR_FMUL : IR_FDIV;
     return ps_e(p, op, ty, 0, x, y);
@@ -1684,9 +1969,8 @@ static u32 ps_abi_place(Parser *p, PsAbi *s, TypeId t, bool anon, u32 *aux, bool
     }
     u32 n = (size + 7) / 8;
     if (!anon) {
-      if (type_align(&p->tt, t) == 16 && (s->ngrn & 1)) {
-        s->ngrn++;
-      }
+      // Apple's variant of the procedure call standard does not start
+      // 16-byte aligned aggregates at an even register
       if (s->ngrn + n <= 8) {
         u32 w = ir_loc(LOC_GPR_AGG, s->ngrn, 0);
         s->ngrn += n;
@@ -1938,6 +2222,10 @@ static void ps_init_write(Parser *p, Operand *op, TypeId t) {
       return;
     }
     ps_data_put(p, off, bytes, size > 8 ? 8 : size);
+    if (size == 16 && ps_is_i128(p, st) && op->v.i < 0) {
+      u64 ones = UINT64_MAX;
+      ps_data_put(p, off + 8, &ones, 8);
+    }
     return;
   }
   if (op->kind == OK_ADDR) {
@@ -2201,6 +2489,9 @@ static void ps_gen_end(Parser *p, u32 fn) {
   u32 sym = ps_decl_sym(p, fn);
   Decl *fd = ps_decl(p, fn);
   ObjSym *x = obj_sym(p->obj, sym);
+  if (fd->spare8 & PS_DECL_USED) {
+    x->flags |= SYM_KEEP;
+  }
   if (fd->linkage == LINK_EXTERNAL) {
     x->flags |= SYM_EXTERN;
     if ((fd->flags & DF_INLINE) && !(fd->spare8 & PS_DECL_EXTDEF)) {
@@ -2260,6 +2551,7 @@ static void ps_gen_unit_end(Parser *p) {
       ps_define_zero(p, td[k], x->type);
     }
   }
+  obj_drop_unused(p->obj);
 }
 
 // --------------------------------------
@@ -3171,6 +3463,8 @@ static void ps_attribute(Parser *p, Attrs *a) {
     a->flags |= AT_WEAK;
   } else if (strcmp(name, "gnu_inline") == 0) {
     a->flags |= AT_GNU_INLINE;
+  } else if (strcmp(name, "used") == 0) {
+    a->flags |= AT_USED;
   } else if (strcmp(name, "may_alias") == 0) {
     a->flags |= AT_MAY_ALIAS;
   } else if (strcmp(name, "unavailable") == 0) {
@@ -4476,6 +4770,9 @@ static u8 ps_decl_bits(const DeclSpec *ds, u8 sc, const Attrs *attrs) {
     }
   } else if (!ds->is_inline || sc == SC_EXTERN) {
     bits |= PS_DECL_EXTDEF;
+  }
+  if (attrs->flags & AT_USED) {
+    bits |= PS_DECL_USED;
   }
   if (attrs->flags & AT_WEAK) {
     bits |= PS_DECL_WEAK;
@@ -5962,6 +6259,9 @@ static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
     double v = ff ? op->v.f
                : type_is_signed(&p->tt, from) ? (double)op->v.i
                                               : (double)op->v.u;
+    if (ps_is_i128(p, from) && !type_is_signed(&p->tt, from) && op->v.i < 0) {
+      v = 340282366920938463463374607431768211456.0 + (double)op->v.i;
+    }
     if (TY_UNQUAL(to) == T_FLOAT) {
       v = (double)(float)v;
     }
@@ -5981,6 +6281,13 @@ static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
       }
     } else {
       op->v.i = ps_wrap(p, to, op->v.u);
+    }
+    // A 128-bit constant is its 64-bit value sign-extended: one that is not
+    // is left to run time
+    if (ps_is_i128(p, to) && op->kind == OK_CONST && op->v.i < 0 &&
+        (ff ? op->v.f >= 0 : !ps_is_i128(p, from) && !type_is_signed(&p->tt, from))) {
+      op->kind = OK_RVAL;
+      op->flags &= (u8)~OF_ICE;
     }
   } else if (type_is_pointer(&p->tt, to)) {
     // An integer constant as a pointer: an absolute address
@@ -7410,13 +7717,13 @@ static u32 ps_saturate(Parser *p, u32 v, TypeId t) {
   return ps_select64(p, ps_e(p, IR_CMP, IR_I64, IC_SGT, v, khi), khi, v);
 }
 
-// Whether a call is of an intrinsic of <arm_neon.h>
+// Whether a call is of an intrinsic of <arm_neon.h> or <arm_acle.h>
 static bool ps_is_neon(Parser *p, const Operand *fn) {
   if (fn->decl == 0) {
     return false;
   }
   const Decl *d = ps_decl(p, fn->decl);
-  return d->kind == DK_FUNC && !(d->flags & DF_DEFINED) && pp_loc_in_neon(p->pp, d->loc);
+  return d->kind == DK_FUNC && !(d->flags & DF_DEFINED) && pp_loc_in_arm_header(p->pp, d->loc);
 }
 
 // The constant an intrinsic needs for argument a, such as a lane or a shift
@@ -7432,6 +7739,30 @@ static bool ps_neon_imm(Parser *p, const Operand *a, i64 *v, u32 loc) {
 static u32 ps_gen_neon(Parser *p, const Operand *fn, TypeId ft, const Operand *as, u32 n,
                        u32 loc) {
   const u8 *full = ident_name(p->idents, ps_decl(p, fn->decl)->name);
+  if (full[0] == '_') {
+    // <arm_acle.h>
+    const char *a = (const char *)full;
+    TypeId rt = ps_strip(p, type_base(&p->tt, ft));
+    if (ps_str_prefix(a, "__crc32") && n == 2) {
+      const char *s = a + 7;
+      bool c = *s == 'c';
+      s += c;
+      u8 lg = *s == 'b' ? 0 : *s == 'h' ? 1 : *s == 'w' ? 2 : 3;
+      return ps_e(p, IR_CRC32, IR_I32, (u8)(lg | (c ? 4 : 0)), ps_val(p, &as[0]), ps_val(p, &as[1]));
+    }
+    if ((ps_str_is(a, "__clz") || ps_str_is(a, "__clzl") || ps_str_is(a, "__clzll") ||
+         ps_str_is(a, "__rev") || ps_str_is(a, "__revl") || ps_str_is(a, "__revll")) &&
+        n == 1) {
+      TypeId at = ps_strip(p, as[0].type);
+      u8 ty = ps_irty(p, at);
+      u32 v = ps_e(p, a[2] == 'c' ? IR_CLZ : IR_BSWAP, ty, 0, ps_val(p, &as[0]), 0);
+      return ps_cvt(p, v, at, rt);
+    }
+    char what[96];
+    snprintf(what, sizeof(what), "the intrinsic '%s'", a);
+    ps_unsupported(p, loc, what);
+    return 0;
+  }
   // The operation: the name between v and the first _, without a final q
   char op[24];
   u32 len = 0;
@@ -7819,20 +8150,18 @@ static void ps_char(Parser *p, Operand *op) {
 }
 
 static void ps_string(Parser *p, Operand *op) {
-  const u8 *parts[256];
-  u32 n = 0;
   u32 loc = p->tok.loc;
+  BufReset(&p->str_parts);
   while (ps_is(p, TOK_STRING)) {
     u32 len;
     const u8 *sp = pp_spelling(p->pp, &p->tok, &len);
-    if (n < 256) {
-      parts[n++] = sp;
-    }
+    BufAppend(&p->str_parts, &sp, sizeof(sp));
     ps_advance(p);
   }
   LitString ls;
   BufReset(&p->strings);
-  lit_string(parts, n, &p->lits, &p->strings, &ls);
+  lit_string((const u8 *const *)(void *)p->str_parts.data, (u32)(p->str_parts.len / sizeof(u8 *)),
+             &p->lits, &p->strings, &ls);
   TypeId elem = T_CHAR;
   switch (ls.encoding) {
   case LIT_ENC_WIDE:
@@ -8582,6 +8911,15 @@ static void ps_call(Parser *p, Operand *op) {
   u32 n = 0;
   u32 extra_loc = 0;
   bool any_error = false;
+  // Some builtins never evaluate their arguments
+  bool saved_emit = p->emit;
+  if (builtin != 0 && builtin != UINT32_MAX) {
+    const char *bn = PS_BUILTINS[builtin - 1].name;
+    if (PS_BUILTINS[builtin - 1].kind == BI_CONSTANT_P || ps_str_is(bn, "__builtin_object_size") ||
+        ps_str_is(bn, "__builtin_dynamic_object_size")) {
+      p->emit = false;
+    }
+  }
   if (!ps_is(p, TOK_RPAREN)) {
     for (;;) {
       Operand a;
@@ -8596,6 +8934,7 @@ static void ps_call(Parser *p, Operand *op) {
           ps_accept(p, TOK_RPAREN);
           ps_op_error(op, op->loc);
           p->call_args.len = args_start;
+          p->emit = saved_emit;
           return;
         }
       } else {
@@ -8615,6 +8954,7 @@ static void ps_call(Parser *p, Operand *op) {
       }
     }
   }
+  p->emit = saved_emit;
   const Operand *pairs = (const Operand *)(void *)(p->call_args.data + args_start);
   Operand args[16];
   for (u32 i = 0; i < n && i < 16; i++) {
@@ -8974,7 +9314,13 @@ static void ps_incdec(Parser *p, Operand *op, bool inc, u32 loc, bool post) {
   }
   u32 old = cur.flags & OF_BITFIELD ? ps_load_bits(p, cur.val, &cur) : ps_load(p, cur.val, cur.type);
   u32 nv;
-  if (ps_is_float_ir(ty)) {
+  if (ps_is_i128(p, t)) {
+    // The old value is the object itself: a copy of it, for x++
+    u32 copy = ps_temp(p, t);
+    ps_copy(p, copy, old, 16);
+    old = copy;
+    nv = ps_i128_binary(p, inc ? TOK_PLUS : TOK_MINUS, old, ps_i128_const(p, 1), false);
+  } else if (ps_is_float_ir(ty)) {
     u32 one = ty == IR_F64 ? ps_k_f64(p, 1.0) : ps_k(p, IR_F32, 0x3F800000u);
     nv = ps_e(p, inc ? IR_FADD : IR_FSUB, ty, 0, old, one);
   } else {
@@ -9307,7 +9653,12 @@ static void ps_unary(Parser *p, Operand *op) {
       TypeId pt = type_promote(&p->tt, t);
       if (op->kind == OK_CONST) {
         ps_const_convert(p, op, pt);
-        if (k == TOK_MINUS) {
+        if (op->kind != OK_CONST) {
+          // Left to run time
+        } else if (k == TOK_MINUS && ps_is_i128(p, pt) && op->v.i == INT64_MIN) {
+          op->kind = OK_RVAL; // 2^63 is not a 128-bit constant here
+          op->flags &= (u16)~OF_ICE;
+        } else if (k == TOK_MINUS) {
           op->v.i = ps_wrap(p, pt, (u64)0 - op->v.u);
         } else if (k == TOK_TILDE) {
           op->v.i = ps_wrap(p, pt, ~op->v.u);
@@ -9325,7 +9676,9 @@ static void ps_unary(Parser *p, Operand *op) {
     if (p->emit && op->kind == OK_RVAL) {
       u8 ty = ps_irty(p, op->type);
       u32 v = ps_cvt(p, ps_val(p, &src), src.type, op->type);
-      if (ty == IR_VOID) {
+      if (ps_is_i128(p, op->type)) {
+        v = ps_i128_unary(p, k, v);
+      } else if (ty == IR_VOID) {
         ps_unsupported(p, loc, "complex and vector arithmetic");
       } else if (k == TOK_MINUS) {
         v = ps_e(p, ps_is_float_ir(ty) ? IR_FNEG : IR_NEG, ty, 0, v, 0);
@@ -9609,9 +9962,6 @@ static void ps_cast(Parser *p, Operand *op) {
   TypeId from = TY_UNQUAL(op->type);
   bool to_scalar = type_is_scalar(&p->tt, to);
   bool vec = type_kind(&p->tt, to) == TY_VECTOR || type_kind(&p->tt, from) == TY_VECTOR;
-  if (vec && p->emit) {
-    ps_unsupported(p, loc, "vector casts");
-  }
   if (vec) {
     if (type_kind(&p->tt, to) == TY_VECTOR && type_kind(&p->tt, from) == TY_VECTOR &&
         type_size(&p->tt, to) != type_size(&p->tt, from)) {
@@ -9620,7 +9970,26 @@ static void ps_cast(Parser *p, Operand *op) {
       ps_op_error(op, loc);
       return;
     }
+    u32 val = 0;
+    if (p->emit) {
+      // The same bits as the other type, through memory
+      u64 size = type_size(&p->tt, to);
+      if (type_size(&p->tt, from) != size) {
+        ps_unsupported(p, loc, "vector casts that change the size");
+      } else {
+        u32 tmp = ps_temp(p, ps_is_mem(p, to) ? to : from);
+        if (ps_is_mem(p, from)) {
+          ps_copy(p, tmp, ps_val(p, &src), size);
+        } else {
+          Operand lv = {.type = from, .kind = OK_LVAL, .val = tmp};
+          ps_store(p, &lv, ps_val(p, &src));
+        }
+        val = ps_is_mem(p, to) ? tmp : ps_load(p, tmp, to);
+      }
+    }
     ps_op_rval(op, to);
+    op->val = val;
+    op->flags |= OF_RUNTIME;
     op->loc = loc;
     return;
   }
@@ -9763,12 +10132,78 @@ static bool ps_truth(Parser *p, const Operand *op, bool *known) {
   return false;
 }
 
+// Folds a 128-bit operation on constants, which are 64-bit values
+// sign-extended; returns false when the result is not one, which leaves it
+// to run time. b is a shift's count, of its own type.
+static bool ps_fold_i128(u8 k, bool sg, i64 a, u64 b, i64 *out) {
+  i64 y = (i64)b;
+  u64 r;
+  switch (k) {
+  case TOK_PLUS:
+  case TOK_MINUS:
+    r = k == TOK_PLUS ? (u64)a + b : (u64)a - b;
+    if (k == TOK_MINUS) {
+      y = (i64)((u64)0 - b);
+      if (b == (u64)INT64_MIN) {
+        return false;
+      }
+    }
+    if ((((u64)a ^ r) & ((u64)y ^ r)) >> 63) {
+      return false; // the sum needs more than 64 bits
+    }
+    break;
+  case TOK_STAR:
+    r = (u64)a * b;
+    if (a != 0 && (((i64)r / a != y) || (a == -1 && y == INT64_MIN))) {
+      return false;
+    }
+    break;
+  case TOK_SLASH:
+  case TOK_PERCENT:
+    if (y == 0 || (!sg && (a < 0 || y < 0)) || (a == INT64_MIN && y == -1)) {
+      return false;
+    }
+    r = (u64)(k == TOK_SLASH ? a / y : a % y);
+    break;
+  case TOK_SHL:
+    if (b >= 64 || (i64)((u64)a << b) >> b != a) {
+      if (a != 0 || b >= 128) {
+        return false;
+      }
+    }
+    r = b >= 64 ? 0 : (u64)a << b;
+    break;
+  case TOK_SHR:
+    if (b >= 128 || (!sg && a < 0)) {
+      return false;
+    }
+    r = b >= 64 ? (a < 0 ? UINT64_MAX : 0) : (u64)(a >> b);
+    break;
+  case TOK_AMP:
+    r = (u64)a & b;
+    break;
+  case TOK_CARET:
+    r = (u64)a ^ b;
+    break;
+  case TOK_PIPE:
+    r = (u64)a | b;
+    break;
+  default:
+    return false;
+  }
+  *out = (i64)r;
+  return true;
+}
+
 // Folds an integer operation; returns false when the result is not a
 // constant, as for a division by zero
 static bool ps_fold_binary(Parser *p, u8 k, TypeId t, u64 a, u64 b, i64 *out) {
   bool sg = type_is_signed(&p->tt, t);
   u32 bits = type_int_bits(&p->tt, t);
   u64 r;
+  if (ps_is_i128(p, t)) {
+    return ps_fold_i128(k, sg, (i64)a, b, out);
+  }
   switch (k) {
   case TOK_STAR:
     r = a * b;
@@ -10128,7 +10563,8 @@ static void ps_apply_binary_check(Parser *p, u8 k, Operand *a, Operand *b, u32 o
         ps_const_convert(p, b, ct);
       }
       i64 r;
-      if (ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
+      if (a->kind == OK_CONST && b->kind == OK_CONST &&
+          ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
         ps_op_int(a, ct, r, ice, loc);
         return;
       }
@@ -11372,7 +11808,7 @@ static Parser *ps_acquire(void) {
   Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
                  &p->label_ids, &p->params, &p->derivs, &p->drafts,
                  &p->cases,  &p->switches, &p->strings, &p->scratch,
-                 &p->builtin_names, &p->implicits};
+                 &p->builtin_names, &p->implicits, &p->str_parts};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufInit(bufs[i], PS_BUF_RESERVE);
   }
@@ -11463,7 +11899,7 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
   Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
                  &p->label_ids, &p->params, &p->derivs, &p->drafts,
                  &p->cases,  &p->switches, &p->strings, &p->scratch,
-                 &p->builtin_names, &p->implicits};
+                 &p->builtin_names, &p->implicits, &p->str_parts};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufReset(bufs[i]);
   }
@@ -11483,6 +11919,7 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
   }
   p->emit = p->gen_fn = false;
   p->tlv_boot = 0;
+  memset(p->rt_syms, 0, sizeof(p->rt_syms));
   p->tls_def = false;
   memset(&p->init, 0, sizeof(p->init));
   p->brk = p->cont = 0;

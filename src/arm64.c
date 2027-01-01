@@ -358,6 +358,16 @@ static void a64_zero(A64 *a, u64 n) {
 }
 
 static void a64_branch(A64 *a, u32 block, u8 kind, u32 insn) {
+  if (kind == 1 || kind == 2) {
+    // A conditional branch reaches 1 MiB, less than a large function: the
+    // opposite condition skips an unconditional branch, which reaches 128
+    // MiB. b.cond flips its condition's low bit; cbnz and cbz differ in bit
+    // 24.
+    u32 inverted = kind == 1 ? insn ^ 1 : insn ^ (1u << 24);
+    a64_put(a, inverted | (2u << 5));
+    kind = 0;
+    insn = 0x14000000u;
+  }
   A64Fixup f = {.pos = a64_pos(a), .block = block, .kind = kind};
   BufAppend(&a->fixups, &f, sizeof(f));
   a64_put(a, insn);
@@ -805,7 +815,13 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
   const IrSlot *slots = ir_slots(f);
   for (u32 s = 0; s < nslots; s++) {
     u32 al = slots[s].align;
-    locals += slots[s].size;
+    if (al > 16) {
+      // x29 is only 16-byte aligned: room to round the address up at run time
+      locals += slots[s].size + al - 16;
+      al = 16;
+    } else {
+      locals += slots[s].size;
+    }
     locals = (locals + al - 1) & ~(al - 1);
     offs[s] = locals;
   }
@@ -840,6 +856,17 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
       break;
     case IR_SLOT:
       a64_add_imm(a, X9, FP, offs[x->a], true);
+      if (slots[x->a].align > 16) {
+        u32 al = slots[x->a].align;
+        u32 sh = 0;
+        while ((1u << sh) < al) {
+          sh++;
+        }
+        a64_add_imm(a, X9, X9, al - 1, false);
+        a64_put(a, 0xD340FC00u | (sh << 16) | (X9 << 5) | X9); // lsr x9, x9, #sh
+        a64_put(a, 0xD3400000u | (((64 - sh) & 63) << 16) | ((63 - sh) << 10) | (X9 << 5) |
+                       X9); // lsl x9, x9, #sh
+      }
       a64_set(a, i, X9);
       break;
     case IR_ARG:
@@ -900,6 +927,7 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
     case IR_ADD:
     case IR_SUB:
     case IR_MUL:
+    case IR_UMULH:
     case IR_SDIV:
     case IR_UDIV:
     case IR_SREM:
@@ -916,6 +944,7 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
       a64_consume(a, x->b);
       static const u32 ops[] = {
           [IR_ADD] = 0x0B000000u,  [IR_SUB] = 0x4B000000u,  [IR_MUL] = 0x1B007C00u,
+          [IR_UMULH] = 0x1BC07C00u,
           [IR_SDIV] = 0x1AC00C00u, [IR_UDIV] = 0x1AC00800u, [IR_AND] = 0x0A000000u,
           [IR_OR] = 0x2A000000u,   [IR_XOR] = 0x4A000000u,  [IR_SHL] = 0x1AC02000u,
           [IR_LSHR] = 0x1AC02400u, [IR_ASHR] = 0x1AC02800u,

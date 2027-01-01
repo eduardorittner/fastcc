@@ -107,6 +107,7 @@ enum {
   X(ADD, 3)                                                                    \
   X(SUB, 3)                                                                    \
   X(MUL, 3)                                                                    \
+  X(UMULH, 3)        /* the high 64 bits of an unsigned 64 by 64 product */    \
   X(SDIV, 3)                                                                   \
   X(UDIV, 3)                                                                   \
   X(SREM, 3)                                                                   \
@@ -415,6 +416,7 @@ enum {
   SYM_USED = 1 << 4,     // referenced: an undefined one goes in the table
   SYM_TENTATIVE = 1 << 5, // only a tentative definition so far
   SYM_FUNC = 1 << 6,
+  SYM_KEEP = 1 << 7, // kept even if nothing refers to it: the used attribute
 };
 
 typedef struct {
@@ -533,6 +535,127 @@ static u32 obj_align(Obj *o, ObjSection sec, u32 align) {
 // The size of section sec
 static u64 obj_size(const Obj *o, u32 sec) {
   return obj_zerofill(sec) ? o->zero_size[sec] : o->bytes[sec].len;
+}
+
+// Drops the functions no other object can see that nothing kept refers to,
+// as static inline functions from headers mostly are: they would refer to
+// what the program may not have. Functions sit one after another in the
+// text section, each with its unwind entry, and refer to each other only
+// through relocations, so dropping one moves those after it down.
+static void obj_drop_unused(Obj *o) {
+  u32 nf = (u32)(o->unwind.len / sizeof(ObjUnwind));
+  if (nf == 0) {
+    return;
+  }
+  ObjUnwind *u = (ObjUnwind *)(void *)o->unwind.data;
+  u32 ns = obj_sym_count(o);
+  // fn[s]: the function symbol s defines, plus 1; live[k]: function k is kept
+  Buf tmp;
+  BufInit(&tmp, (u64)1 << 32);
+  u32 *fn = (u32 *)BufExtend(&tmp, (u64)ns * 4);
+  memset(fn, 0, (u64)ns * 4);
+  u32 *live = (u32 *)BufExtend(&tmp, (u64)nf * 4);
+  u32 *work = (u32 *)BufExtend(&tmp, (u64)nf * 4);
+  u32 nwork = 0;
+  for (u32 k = 0; k < nf; k++) {
+    fn[u[k].sym] = k + 1;
+    const ObjSym *x = obj_sym(o, u[k].sym);
+    bool visible = (x->flags & SYM_EXTERN) && !((x->flags & SYM_WEAK) && (x->flags & SYM_HIDDEN));
+    live[k] = visible || (x->flags & SYM_KEEP);
+    if (live[k]) {
+      work[nwork++] = k;
+    }
+  }
+  // What the data refers to is kept
+  for (u32 sec = 0; sec < SEC_COUNT; sec++) {
+    if (sec == SEC_TEXT) {
+      continue;
+    }
+    const ObjReloc *r = (const ObjReloc *)(void *)o->relocs[sec].data;
+    for (u32 j = 0; j < (u32)(o->relocs[sec].len / sizeof(ObjReloc)); j++) {
+      u32 k = fn[r[j].sym];
+      if (k != 0 && !live[k - 1]) {
+        live[k - 1] = 1;
+        work[nwork++] = k - 1;
+      }
+    }
+  }
+  // And what kept functions refer to. Text relocations come in the order of
+  // the functions, so each function's are found by a binary search.
+  const ObjReloc *tr = (const ObjReloc *)(void *)o->relocs[SEC_TEXT].data;
+  u32 ntr = (u32)(o->relocs[SEC_TEXT].len / sizeof(ObjReloc));
+  while (nwork > 0) {
+    u32 k = work[--nwork];
+    u32 lo = 0, hi = ntr;
+    while (lo < hi) {
+      u32 mid = (lo + hi) / 2;
+      if (tr[mid].offset < u[k].start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    for (u32 j = lo; j < ntr && tr[j].offset < u[k].start + u[k].len; j++) {
+      u32 t = fn[tr[j].sym];
+      if (t != 0 && !live[t - 1]) {
+        live[t - 1] = 1;
+        work[nwork++] = t - 1;
+      }
+    }
+  }
+  u32 dead = 0;
+  for (u32 k = 0; k < nf; k++) {
+    dead += !live[k];
+  }
+  if (dead == 0) {
+    BufRelease(&tmp);
+    return;
+  }
+  // Moves the kept code down, with its relocations, symbols and unwind
+  // entries
+  u8 *text = o->bytes[SEC_TEXT].data;
+  u32 at = 0, nu = 0, nr = 0, j = 0;
+  ObjReloc *wr = (ObjReloc *)(void *)o->relocs[SEC_TEXT].data;
+  for (u32 k = 0; k < nf; k++) {
+    ObjUnwind f = u[k];
+    u32 end = f.start + f.len;
+    if (!live[k]) {
+      ObjSym *x = obj_sym(o, f.sym);
+      x->flags &= (u8) ~(SYM_DEFINED | SYM_USED);
+      x->sec = 0;
+      while (j < ntr && tr[j].offset < end) {
+        j++;
+      }
+      continue;
+    }
+    while (j < ntr && tr[j].offset < end) {
+      ObjReloc r = tr[j++];
+      r.offset = r.offset - f.start + at;
+      wr[nr++] = r;
+    }
+    memmove(text + at, text + f.start, f.len);
+    obj_sym(o, f.sym)->value = at;
+    f.start = at;
+    u[nu++] = f;
+    at += f.len;
+  }
+  o->bytes[SEC_TEXT].len = at;
+  o->relocs[SEC_TEXT].len = (u64)nr * sizeof(ObjReloc);
+  o->unwind.len = (u64)nu * sizeof(ObjUnwind);
+  // Undefined symbols only the dropped code used leave the table
+  for (u32 s = 1; s < ns; s++) {
+    ObjSym *x = obj_sym(o, s);
+    if (!(x->flags & SYM_DEFINED)) {
+      x->flags &= (u8)~SYM_USED;
+    }
+  }
+  for (u32 sec = 0; sec < SEC_COUNT; sec++) {
+    const ObjReloc *r = (const ObjReloc *)(void *)o->relocs[sec].data;
+    for (u32 i = 0; i < (u32)(o->relocs[sec].len / sizeof(ObjReloc)); i++) {
+      obj_sym(o, r[i].sym)->flags |= SYM_USED;
+    }
+  }
+  BufRelease(&tmp);
 }
 
 // Defines symbol s at the current end of sec, after aligning it

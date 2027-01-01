@@ -1985,16 +1985,22 @@ static u32 pp_try_path(PP *pp, const char *dir, const char *name, u32 len) {
   return pp_file_get(pp, path, NULL);
 }
 
-// Whether loc is in fastcc's own <arm_neon.h>, whose functions are the
-// NEON intrinsics
-static bool pp_loc_in_neon(PP *pp, u32 loc) {
+// Whether loc is in fastcc's own <arm_neon.h> or <arm_acle.h>, whose
+// functions are intrinsics
+static bool pp_loc_in_arm_header(PP *pp, u32 loc) {
   if (loc == LEX_NONE || PP_COUNT(pp->insts, PPInst) == 0) {
     return false;
   }
   const char *path = pp_file(pp, pp_inst(pp, pp_inst_of(pp, loc))->file)->path;
-  static const char want[] = PP_BUILTIN_DIR "/arm_neon.h";
   u64 n = strlen(path);
-  return n == sizeof(want) - 1 && memcmp(path, want, n) == 0;
+  for (u32 h = 0; h < LEX_COUNT(pp_arm_headers); h++) {
+    u64 dn = sizeof(PP_BUILTIN_DIR) - 1, hn = strlen(pp_arm_headers[h].name);
+    if (n == dn + 1 + hn && memcmp(path, PP_BUILTIN_DIR, dn) == 0 && path[dn] == '/' &&
+        memcmp(path + dn + 1, pp_arm_headers[h].name, hn) == 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 static u32 pp_try_dir(PP *pp, const PPDir *d, const char *name, u32 len) {
