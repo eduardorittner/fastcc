@@ -31,7 +31,7 @@
 typedef struct {
   u32 pos;   // instruction index in code
   u32 block; // target block
-  u8 kind;   // 0 B, 1 B.cond, 2 CBNZ w, 3 ADR
+  u8 kind;   // 0 B, 1 B.cond, 2 CBNZ w, 3 block address into x9
 } A64Fixup;
 
 typedef struct {
@@ -1123,10 +1123,18 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
       a64_add_imm(a, X9, FP, 16 + (u64)x->a, false);
       a64_set(a, i, X9);
       break;
-    case IR_BLOCKADDR:
-      a64_branch(a, x->a, 3, 0x10000000u | X9); // adr x9, block
+    case IR_BLOCKADDR: {
+      // adr reaches 1 MiB, less than a large function: x9 takes this
+      // instruction's address plus a signed 32-bit offset built in w10
+      A64Fixup f = {.pos = a64_pos(a), .block = x->a, .kind = 3};
+      BufAppend(&a->fixups, &f, sizeof(f));
+      a64_put(a, 0x10000000u | X9);                         // adr x9, .
+      a64_put(a, 0x52800000u | X10);                        // movz w10, #lo
+      a64_put(a, 0x72A00000u | X10);                        // movk w10, #hi, lsl 16
+      a64_put(a, 0x8B20C000u | (X10 << 16) | (X9 << 5) | X9); // add x9, x9, w10, sxtw
       a64_set(a, i, X9);
       break;
+    }
     case IR_IJMP:
       a64_get(a, X9, x->a);
       a64_consume(a, x->a);
@@ -1251,8 +1259,9 @@ static bool a64_compile(A64 *a, const IrFunc *f, const Obj *o) {
       code[fx[k].pos] |= ((u32)d & 0x7FFFF) << 5;
       break;
     default: {
-      i32 bytes = d * 4;
-      code[fx[k].pos] |= (((u32)bytes & 3) << 29) | ((((u32)bytes >> 2) & 0x7FFFF) << 5);
+      u32 bytes = (u32)d * 4;
+      code[fx[k].pos + 1] |= (bytes & 0xFFFF) << 5;
+      code[fx[k].pos + 2] |= (bytes >> 16) << 5;
       break;
     }
     }

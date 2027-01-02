@@ -87,6 +87,7 @@ enum {
   DF_THREAD = 1 << 7,
   DF_INVALID = 1 << 8, // its type had an error: uses of it say nothing more
   DF_CONST_INIT = 1 << 9, // a const integer with a constant initializer
+  DF_CONST_WIDE = 1 << 10, // and its value is in Parser.wide_consts
 };
 
 typedef enum {
@@ -106,7 +107,8 @@ typedef struct {
   u16 flags;
   u32 depth;  // the scope it was declared in
   u32 shadow; // the declaration the name meant before it
-  i64 value;  // an enumerator's value
+  i64 value;  // an enumerator's value, a DF_CONST_INIT object's, or with
+              // DF_CONST_WIDE its index in Parser.wide_consts
   u32 builtin; // a builtin function's index in PS_BUILTINS, plus 1
   u32 spare;   // code generation: an automatic object's slot or a static
                // local's symbol, plus 1
@@ -203,6 +205,7 @@ enum {
   OF_REGISTER = 1 << 6,  // an lvalue declared register
   OF_PAREN = 1 << 7,     // in parentheses
   OF_RUNTIME = 1 << 8,   // depends on what an object holds or a call returns
+  OF_WIDE = 1 << 9,      // a 128-bit constant whose high half is hi
 };
 
 typedef struct {
@@ -217,12 +220,30 @@ typedef struct {
     u64 u;
     double f;
   } v;
+  i64 hi;  // a 128-bit constant's high half, when OF_WIDE: else v.i's sign
   u32 loc; // where the expression starts
   u32 decl; // the declaration an identifier named, or 0
   u32 val;  // its IR, as ps_val describes
   u8 bit_off;  // a bit-field's bit in its storage unit
   u8 bit_unit; // a bit-field's storage unit, in bytes
 } Operand;
+
+// A 128-bit constant's value
+static u128 ps_const128(const Operand *op) {
+  i64 hi = (op->flags & OF_WIDE) ? op->hi : (op->v.i < 0 ? -1 : 0);
+  return ((u128)(u64)hi << 64) | op->v.u;
+}
+
+// Stores a 128-bit constant's value
+static void ps_set128(Operand *op, u128 v) {
+  op->v.u = (u64)v;
+  op->hi = (i64)(u64)(v >> 64);
+  if (op->hi == (op->v.i < 0 ? -1 : 0)) {
+    op->flags &= (u16)~OF_WIDE;
+  } else {
+    op->flags |= OF_WIDE;
+  }
+}
 
 // --------------------------------------
 // The parser
@@ -292,6 +313,7 @@ typedef struct {
   Buf switches; // SwitchCtx
   Buf strings;  // string literal bytes, scratch
   Buf str_parts; // const u8 *: the spellings of a literal's pieces, scratch
+  Buf wide_consts; // u128: the values of const objects too wide for Decl.value
   Buf scratch;  // literal decoding
 
   // The function being parsed
@@ -302,7 +324,7 @@ typedef struct {
   bool implicit_pending; // the next declarator's type has no specifier
   bool invalid_pending;  // the next declarator's specifiers had an error
   bool init_const;       // the last scalar initializer was a constant
-  i64 init_value;        // and its value
+  u128 init_value;       // and its value
   bool maybe_cast;       // the next primary starts a parenthesized expression
   u32 typos;             // typo corrections tried, which Clang caps at 50
   u32 typo_failed;       // where the last one failed: it is not tried again
@@ -1411,7 +1433,8 @@ static u32 ps_val(Parser *p, const Operand *op) {
       return ps_k(p, IR_F32, b);
     }
     if (ps_is_i128(p, op->type)) {
-      return ps_i128_const(p, op->v.u);
+      u128 c = ps_const128(op);
+      return ps_i128_make(p, ps_k(p, IR_I64, (u64)c), ps_k(p, IR_I64, (u64)(c >> 64)));
     }
     if (ty == IR_VOID) {
       return 0;
@@ -2222,9 +2245,9 @@ static void ps_init_write(Parser *p, Operand *op, TypeId t) {
       return;
     }
     ps_data_put(p, off, bytes, size > 8 ? 8 : size);
-    if (size == 16 && ps_is_i128(p, st) && op->v.i < 0) {
-      u64 ones = UINT64_MAX;
-      ps_data_put(p, off + 8, &ones, 8);
+    if (size == 16 && ps_is_i128(p, st)) {
+      u64 hi = (u64)(ps_const128(op) >> 64);
+      ps_data_put(p, off + 8, &hi, 8);
     }
     return;
   }
@@ -5394,8 +5417,14 @@ static void ps_init_declarators(Parser *p, DeclSpec *ds, bool file) {
           // Clang folds reads of it where a constant is needed
           if (p->init_const && (TY_QUALS(t) & TQ_CONST) && !(TY_QUALS(t) & TQ_VOLATILE) &&
               type_is_integer(&p->tt, t)) {
-            ps_decl(p, di)->flags |= DF_CONST_INIT;
-            ps_decl(p, di)->value = p->init_value;
+            Decl *d = ps_decl(p, di);
+            d->flags |= DF_CONST_INIT;
+            d->value = (i64)(u64)p->init_value;
+            if ((u128)(i128)d->value != p->init_value) {
+              d->flags |= DF_CONST_WIDE;
+              d->value = (i64)(p->wide_consts.len / sizeof(u128));
+              BufAppend(&p->wide_consts, &p->init_value, sizeof(u128));
+            }
           }
         }
       }
@@ -6148,6 +6177,8 @@ close:
   }
 }
 
+static void ps_const_convert(Parser *p, Operand *op, TypeId to);
+
 // Parses the initializer after =, for an object of type *type, which an
 // incomplete array's initializer completes. Returns whether *type is set.
 static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc) {
@@ -6180,8 +6211,14 @@ static bool ps_initializer(Parser *p, TypeId *type, bool is_static, u32 loc) {
   }
   // Clang reports the conversion at the declarator's name
   ps_init_scalar_at(p, &op, t, is_static, loc);
-  p->init_const = op.kind == OK_CONST;
-  p->init_value = op.v.i;
+  p->init_const = false;
+  if (op.kind == OK_CONST && type_is_integer(&p->tt, t)) {
+    // The value the object holds
+    Operand c = op;
+    ps_const_convert(p, &c, t);
+    p->init_const = c.kind == OK_CONST;
+    p->init_value = ps_is_i128(p, t) ? ps_const128(&c) : (u128)(i128)c.v.i;
+  }
   return true;
 }
 
@@ -6234,6 +6271,9 @@ static bool ps_is_float_type(Parser *p, TypeId t) {
 }
 
 static bool ps_fold_int(Parser *p, const Operand *op, i64 *out) {
+  if (op->kind == OK_CONST && (op->flags & OF_WIDE)) {
+    return false; // more than 64 bits
+  }
   if (op->kind == OK_CONST && type_is_integer(&p->tt, op->type)) {
     *out = op->v.i;
     return true;
@@ -6256,22 +6296,37 @@ static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
     op->kind = OK_RVAL;
     op->flags &= (u8)~OF_ICE;
   } else if (tf) {
+    bool single = TY_UNQUAL(to) == T_FLOAT;
     double v = ff ? op->v.f
                : type_is_signed(&p->tt, from) ? (double)op->v.i
                                               : (double)op->v.u;
-    if (ps_is_i128(p, from) && !type_is_signed(&p->tt, from) && op->v.i < 0) {
-      v = 340282366920938463463374607431768211456.0 + (double)op->v.i;
+    if (!ff && ps_is_i128(p, from)) {
+      u128 c = ps_const128(op);
+      bool sg = type_is_signed(&p->tt, from);
+      v = single ? (sg ? (double)(float)(i128)c : (double)(float)c)
+                 : (sg ? (double)(i128)c : (double)c);
     }
-    if (TY_UNQUAL(to) == T_FLOAT) {
+    if (single) {
       v = (double)(float)v;
     }
     op->v.f = v;
     op->flags &= (u8)~OF_ICE;
   } else if (type_is_integer(&p->tt, to)) {
+    bool wide = ps_is_i128(p, to);
     if (ff) {
       double v = op->v.f;
+      bool sg = type_is_signed(&p->tt, to);
       if (type_int_kind(&p->tt, to) == TY_BOOL) {
         op->v.i = v != 0;
+      } else if (wide) {
+        // 2^127 and 2^128
+        double top = sg ? 170141183460469231731687303715884105728.0
+                        : 340282366920938463463374607431768211456.0;
+        if (v != v || v >= top || (sg ? v < -top : v <= -1.0)) {
+          op->kind = OK_RVAL;
+        } else {
+          ps_set128(op, v < 0 ? (u128)(i128)v : (u128)v);
+        }
       } else if (v != v || v >= 18446744073709551616.0 || v <= -9223372036854775809.0) {
         op->kind = OK_RVAL; // out of range: not a constant
       } else if (v >= 9223372036854775808.0) {
@@ -6280,19 +6335,25 @@ static void ps_const_convert(Parser *p, Operand *op, TypeId to) {
         op->v.i = ps_wrap(p, to, (u64)(i64)v);
       }
     } else {
-      op->v.i = ps_wrap(p, to, op->v.u);
+      u128 c = ps_is_i128(p, from)                ? ps_const128(op)
+               : type_is_signed(&p->tt, from) ? (u128)(i128)op->v.i
+                                              : (u128)op->v.u;
+      if (wide) {
+        ps_set128(op, c);
+      } else {
+        op->v.i = type_int_kind(&p->tt, to) == TY_BOOL ? c != 0 : ps_wrap(p, to, (u64)c);
+      }
     }
-    // A 128-bit constant is its 64-bit value sign-extended: one that is not
-    // is left to run time
-    if (ps_is_i128(p, to) && op->kind == OK_CONST && op->v.i < 0 &&
-        (ff ? op->v.f >= 0 : !ps_is_i128(p, from) && !type_is_signed(&p->tt, from))) {
-      op->kind = OK_RVAL;
-      op->flags &= (u8)~OF_ICE;
+    if (op->kind != OK_CONST) {
+      op->flags &= (u16)~OF_ICE;
     }
   } else if (type_is_pointer(&p->tt, to)) {
     // An integer constant as a pointer: an absolute address
     op->kind = OK_ADDR;
     op->sym = 0;
+  }
+  if (op->kind != OK_CONST || !ps_is_i128(p, to) || !type_is_integer(&p->tt, to)) {
+    op->flags &= (u16)~OF_WIDE;
   }
   op->type = TY_UNQUAL(to);
 }
@@ -6327,7 +6388,13 @@ static void ps_rvalue_check(Parser *p, Operand *op) {
     bool folds = op->decl != 0 && (ps_decl(p, op->decl)->flags & DF_CONST_INIT);
     if (folds && k != TY_ATOMIC) {
       // Its value, though not an integer constant expression
-      ps_op_int(op, TY_UNQUAL(t), ps_decl(p, op->decl)->value, false, op->loc);
+      const Decl *d = ps_decl(p, op->decl);
+      ps_op_int(op, TY_UNQUAL(t), d->value, false, op->loc);
+      if (d->flags & DF_CONST_WIDE) {
+        u128 v;
+        memcpy(&v, p->wide_consts.data + (u64)d->value * sizeof(u128), sizeof(v));
+        ps_set128(op, v);
+      }
       return;
     }
     op->flags = (u16)((op->flags & OF_ANY) | (folds ? 0 : OF_RUNTIME));
@@ -6341,7 +6408,7 @@ static void ps_rvalue_check(Parser *p, Operand *op) {
 
 static bool ps_is_npc(Parser *p, const Operand *op) {
   if (op->kind == OK_CONST && (op->flags & OF_ICE) &&
-      type_is_integer(&p->tt, op->type) && op->v.i == 0) {
+      type_is_integer(&p->tt, op->type) && op->v.i == 0 && !(op->flags & OF_WIDE)) {
     return true;
   }
   return (op->flags & OF_NPC) != 0;
@@ -9633,7 +9700,9 @@ static void ps_unary(Parser *p, Operand *op) {
     }
     if (k == TOK_BANG) {
       if (op->kind == OK_CONST) {
-        bool z = ps_is_float_type(p, t) ? op->v.f == 0 : op->v.i == 0;
+        bool z = ps_is_float_type(p, t) ? op->v.f == 0
+                 : ps_is_i128(p, t)      ? ps_const128(op) == 0
+                                         : op->v.i == 0;
         ps_op_int(op, T_INT, z, (op->flags & OF_ICE) != 0, loc);
       } else if (op->kind == OK_ADDR && op->sym != 0) {
         ps_op_int(op, T_INT, 0, false, loc);
@@ -9655,9 +9724,9 @@ static void ps_unary(Parser *p, Operand *op) {
         ps_const_convert(p, op, pt);
         if (op->kind != OK_CONST) {
           // Left to run time
-        } else if (k == TOK_MINUS && ps_is_i128(p, pt) && op->v.i == INT64_MIN) {
-          op->kind = OK_RVAL; // 2^63 is not a 128-bit constant here
-          op->flags &= (u16)~OF_ICE;
+        } else if (ps_is_i128(p, pt) && (k == TOK_MINUS || k == TOK_TILDE)) {
+          u128 c = ps_const128(op);
+          ps_set128(op, k == TOK_MINUS ? (u128)0 - c : ~c);
         } else if (k == TOK_MINUS) {
           op->v.i = ps_wrap(p, pt, (u64)0 - op->v.u);
         } else if (k == TOK_TILDE) {
@@ -10041,7 +10110,7 @@ static void ps_cast(Parser *p, Operand *op) {
     ps_const_convert(p, op, to);
     if (op->kind == OK_CONST && type_is_integer(&p->tt, to)) {
       // A floating constant cast straight to an integer stays an ICE
-      op->flags = ice || was_float ? OF_ICE : 0;
+      op->flags = (u16)((ice || was_float ? OF_ICE : 0) | (op->flags & OF_WIDE));
     } else if (op->kind == OK_ADDR) {
       op->flags = npc ? OF_NPC : 0;
       op->v.i = op->v.i;
@@ -10120,7 +10189,9 @@ static void ps_invalid_operands(Parser *p, u32 loc, const Operand *a, const Oper
 static bool ps_truth(Parser *p, const Operand *op, bool *known) {
   *known = true;
   if (op->kind == OK_CONST) {
-    return ps_is_float_type(p, op->type) ? op->v.f != 0 : op->v.i != 0;
+    return ps_is_float_type(p, op->type) ? op->v.f != 0
+           : ps_is_i128(p, op->type)     ? ps_const128(op) != 0
+                                         : op->v.i != 0;
   }
   if (op->kind == OK_ADDR) {
     if (op->sym == 0) {
@@ -10132,66 +10203,64 @@ static bool ps_truth(Parser *p, const Operand *op, bool *known) {
   return false;
 }
 
-// Folds a 128-bit operation on constants, which are 64-bit values
-// sign-extended; returns false when the result is not one, which leaves it
-// to run time. b is a shift's count, of its own type.
-static bool ps_fold_i128(u8 k, bool sg, i64 a, u64 b, i64 *out) {
-  i64 y = (i64)b;
-  u64 r;
+// Folds a 128-bit operation on constants: false when the result is not a
+// constant, as for a division by zero. b is a shift's count, of its own type.
+static bool ps_fold_i128(u8 k, bool sg, u128 a, u128 b, u128 *out) {
+  u128 min = (u128)1 << 127;
   switch (k) {
   case TOK_PLUS:
+    *out = a + b;
+    return true;
   case TOK_MINUS:
-    r = k == TOK_PLUS ? (u64)a + b : (u64)a - b;
-    if (k == TOK_MINUS) {
-      y = (i64)((u64)0 - b);
-      if (b == (u64)INT64_MIN) {
-        return false;
-      }
-    }
-    if ((((u64)a ^ r) & ((u64)y ^ r)) >> 63) {
-      return false; // the sum needs more than 64 bits
-    }
-    break;
+    *out = a - b;
+    return true;
   case TOK_STAR:
-    r = (u64)a * b;
-    if (a != 0 && (((i64)r / a != y) || (a == -1 && y == INT64_MIN))) {
-      return false;
-    }
-    break;
+    *out = a * b;
+    return true;
   case TOK_SLASH:
   case TOK_PERCENT:
-    if (y == 0 || (!sg && (a < 0 || y < 0)) || (a == INT64_MIN && y == -1)) {
+    if (b == 0 || (sg && a == min && b == ~(u128)0)) {
       return false;
     }
-    r = (u64)(k == TOK_SLASH ? a / y : a % y);
-    break;
+    if (sg) {
+      *out = (u128)(k == TOK_SLASH ? (i128)a / (i128)b : (i128)a % (i128)b);
+    } else {
+      *out = k == TOK_SLASH ? a / b : a % b;
+    }
+    return true;
   case TOK_SHL:
-    if (b >= 64 || (i64)((u64)a << b) >> b != a) {
-      if (a != 0 || b >= 128) {
-        return false;
-      }
-    }
-    r = b >= 64 ? 0 : (u64)a << b;
-    break;
   case TOK_SHR:
-    if (b >= 128 || (!sg && a < 0)) {
+    if (b >= 128) {
       return false;
     }
-    r = b >= 64 ? (a < 0 ? UINT64_MAX : 0) : (u64)(a >> b);
-    break;
+    *out = k == TOK_SHL ? a << b : sg ? (u128)((i128)a >> b) : a >> b;
+    return true;
   case TOK_AMP:
-    r = (u64)a & b;
-    break;
+    *out = a & b;
+    return true;
   case TOK_CARET:
-    r = (u64)a ^ b;
-    break;
+    *out = a ^ b;
+    return true;
   case TOK_PIPE:
-    r = (u64)a | b;
-    break;
+    *out = a | b;
+    return true;
   default:
     return false;
   }
-  *out = (i64)r;
+}
+
+// Folds a 128-bit operation on constants a and b into a
+static bool ps_fold_ops128(Parser *p, u8 k, TypeId t, Operand *a, const Operand *b, bool ice,
+                           u32 loc) {
+  u128 y = ps_is_i128(p, b->type)           ? ps_const128(b)
+           : type_is_signed(&p->tt, b->type) ? (u128)(i128)b->v.i
+                                             : (u128)b->v.u;
+  u128 r;
+  if (!ps_fold_i128(k, type_is_signed(&p->tt, t), ps_const128(a), y, &r)) {
+    return false;
+  }
+  ps_op_int(a, t, 0, ice, loc);
+  ps_set128(a, r);
   return true;
 }
 
@@ -10201,9 +10270,6 @@ static bool ps_fold_binary(Parser *p, u8 k, TypeId t, u64 a, u64 b, i64 *out) {
   bool sg = type_is_signed(&p->tt, t);
   u32 bits = type_int_bits(&p->tt, t);
   u64 r;
-  if (ps_is_i128(p, t)) {
-    return ps_fold_i128(k, sg, (i64)a, b, out);
-  }
   switch (k) {
   case TOK_STAR:
     r = a * b;
@@ -10285,6 +10351,24 @@ static i64 ps_compare(Parser *p, u8 k, TypeId t, const Operand *a, const Operand
     }
   }
   bool sg = type_is_signed(&p->tt, t);
+  if (ps_is_i128(p, t)) {
+    u128 x = ps_const128(a), y = ps_const128(b);
+    bool lt = sg ? (i128)x < (i128)y : x < y, gt = sg ? (i128)x > (i128)y : x > y;
+    switch (k) {
+    case TOK_LT:
+      return lt;
+    case TOK_GT:
+      return gt;
+    case TOK_LE:
+      return !gt;
+    case TOK_GE:
+      return !lt;
+    case TOK_EQ:
+      return x == y;
+    default:
+      return x != y;
+    }
+  }
   if (sg) {
     i64 x = a->v.i, y = b->v.i;
     switch (k) {
@@ -10533,8 +10617,11 @@ static void ps_apply_binary_check(Parser *p, u8 k, Operand *a, Operand *b, u32 o
           return;
         }
         i64 r;
-        if (ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
-          ps_op_int(a, ct, r, ice, loc);
+        if (ps_is_i128(p, ct) ? ps_fold_ops128(p, k, ct, a, b, ice, loc)
+                              : ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
+          if (!ps_is_i128(p, ct)) {
+            ps_op_int(a, ct, r, ice, loc);
+          }
           return;
         }
       }
@@ -10563,8 +10650,12 @@ static void ps_apply_binary_check(Parser *p, u8 k, Operand *a, Operand *b, u32 o
         ps_const_convert(p, b, ct);
       }
       i64 r;
-      if (a->kind == OK_CONST && b->kind == OK_CONST &&
-          ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
+      if (a->kind == OK_CONST && b->kind == OK_CONST && ps_is_i128(p, ct)) {
+        if (ps_fold_ops128(p, k, ct, a, b, ice, loc)) {
+          return;
+        }
+      } else if (a->kind == OK_CONST && b->kind == OK_CONST &&
+                 ps_fold_binary(p, k, ct, a->v.u, b->v.u, &r)) {
         ps_op_int(a, ct, r, ice, loc);
         return;
       }
@@ -11808,7 +11899,7 @@ static Parser *ps_acquire(void) {
   Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
                  &p->label_ids, &p->params, &p->derivs, &p->drafts,
                  &p->cases,  &p->switches, &p->strings, &p->scratch,
-                 &p->builtin_names, &p->implicits, &p->str_parts};
+                 &p->builtin_names, &p->implicits, &p->str_parts, &p->wide_consts};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufInit(bufs[i], PS_BUF_RESERVE);
   }
@@ -11899,7 +11990,7 @@ static void ps_unit(Parser *p, PP *pp, bool timed) {
   Buf *bufs[] = {&p->decls,  &p->tagbs,    &p->undo,    &p->scopes,
                  &p->label_ids, &p->params, &p->derivs, &p->drafts,
                  &p->cases,  &p->switches, &p->strings, &p->scratch,
-                 &p->builtin_names, &p->implicits, &p->str_parts};
+                 &p->builtin_names, &p->implicits, &p->str_parts, &p->wide_consts};
   for (u32 i = 0; i < LEX_COUNT(bufs); i++) {
     BufReset(bufs[i]);
   }

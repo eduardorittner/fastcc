@@ -56,6 +56,10 @@ typedef int16_t i16;
 typedef int32_t i32;
 typedef int64_t i64;
 
+// 128-bit integers, which the compiler needs to fold __int128 constants
+__extension__ typedef unsigned __int128 u128;
+__extension__ typedef __int128 i128;
+
 typedef float f32;
 typedef double f64;
 

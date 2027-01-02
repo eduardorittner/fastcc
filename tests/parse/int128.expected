@@ -1,0 +1,2 @@
+int128.c:17:16: error: static assertion failed
+exit 1
